@@ -1,5 +1,106 @@
 /** @type {import('next').NextConfig} */
 
+/**
+ * Loopback/unspecified classification for a hostname produced by the URL
+ * parser. Mirrors the predicate in `src/lib/config.ts` so the build-time guard
+ * and the runtime resolver make the same decision for the same origin.
+ *
+ * The URL parser lower-cases the host, compresses IPv6 literals and normalises
+ * shortened IPv4 forms, but it preserves trailing dots and bracketed IPv6
+ * literals, so both are normalised here.
+ */
+function isProhibitedIpv4(hostname) {
+  const parts = hostname.split(".");
+  if (parts.length !== 4) {
+    // Not a dotted-quad, so not an IPv4 literal.
+    return false;
+  }
+  const octets = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return false;
+    const value = Number(part);
+    if (value > 255) return false;
+    octets.push(value);
+  }
+  // 127.0.0.0/8 is the entire IPv4 loopback range.
+  return octets[0] === 127;
+}
+
+function parseIpv6Hextets(literal) {
+  const inner = literal.slice(1, -1);
+  if (!inner) return null;
+
+  const halves = inner.split("::");
+  if (halves.length > 2) return null;
+
+  const groupsOf = (part) => (part === "" ? [] : part.split(":"));
+  const head = groupsOf(halves[0]);
+  const tail = halves.length === 2 ? groupsOf(halves[1]) : [];
+
+  const values = [];
+  for (const group of [...head, ...tail]) {
+    if (!/^[0-9a-f]{1,4}$/.test(group)) return null;
+    values.push(parseInt(group, 16));
+  }
+
+  if (halves.length === 1) {
+    return values.length === 8 ? values : null;
+  }
+  if (values.length > 7) return null;
+
+  const zeros = new Array(8 - values.length).fill(0);
+  return [...values.slice(0, head.length), ...zeros, ...values.slice(head.length)];
+}
+
+function isProhibitedIpv6(literal) {
+  const hextets = parseIpv6Hextets(literal);
+  if (!hextets) return false;
+
+  // ::1 (loopback) and :: (unspecified).
+  if (hextets.slice(0, 7).every((hextet) => hextet === 0)) {
+    return hextets[7] === 0 || hextets[7] === 1;
+  }
+
+  // IPv4-mapped (::ffff:a.b.c.d) and IPv4-compatible (::a.b.c.d) addresses are
+  // judged by the IPv4 address they embed.
+  const mapped =
+    hextets.slice(0, 5).every((hextet) => hextet === 0) && hextets[5] === 0xffff;
+  const compatible = hextets.slice(0, 6).every((hextet) => hextet === 0);
+  if (mapped || compatible) {
+    const embedded = [
+      hextets[6] >> 8,
+      hextets[6] & 0xff,
+      hextets[7] >> 8,
+      hextets[7] & 0xff,
+    ].map((octet) => octet & 0xff);
+    return embedded[0] === 127 || embedded.every((octet) => octet === 0);
+  }
+
+  return false;
+}
+
+function isProhibitedHost(hostname) {
+  // Trailing dots are an equivalent spelling of the same name.
+  const host = hostname.toLowerCase().replace(/\.+$/, "");
+  if (!host) return false;
+
+  if (host.startsWith("[") && host.endsWith("]")) {
+    return isProhibitedIpv6(host);
+  }
+
+  // localhost and every subdomain of it.
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+
+  // Retained from the reference guard: the canonical loopback address and the
+  // IPv4 wildcard. The range and literal checks below cover the rest.
+  if (host === "127.0.0.1" || host === "0.0.0.0") return true;
+
+  // Existing rule: any ".local" hostname.
+  if (host.endsWith(".local")) return true;
+
+  return isProhibitedIpv4(host);
+}
+
 function validateBuildApiOrigin() {
   const isHosted = Boolean(process.env.NETLIFY || process.env.VERCEL || process.env.HOSTED_BUILD);
   const raw = process.env.NEXT_PUBLIC_API_BASE_URL;
@@ -19,12 +120,7 @@ function validateBuildApiOrigin() {
     if (url.protocol !== "https:") {
       throw new Error(`Build-time validation error: NEXT_PUBLIC_API_BASE_URL must use https://, got "${url.protocol}".`);
     }
-    const isLoopback =
-      url.hostname === "localhost" ||
-      url.hostname === "127.0.0.1" ||
-      url.hostname === "0.0.0.0" ||
-      url.hostname.endsWith(".local");
-    if (isLoopback) {
+    if (isProhibitedHost(url.hostname)) {
       throw new Error("Build-time validation error: NEXT_PUBLIC_API_BASE_URL cannot use a localhost/loopback destination in hosted builds.");
     }
     if (url.username || url.password) {
