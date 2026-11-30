@@ -1,4 +1,56 @@
 /** @type {import('next').NextConfig} */
+
+function validateBuildApiOrigin() {
+  const isHosted = Boolean(process.env.NETLIFY || process.env.VERCEL || process.env.HOSTED_BUILD);
+  const raw = process.env.NEXT_PUBLIC_API_BASE_URL;
+
+  if (isHosted) {
+    if (!raw || !raw.trim()) {
+      throw new Error(
+        "Build-time validation error: Missing required NEXT_PUBLIC_API_BASE_URL in hosted production environment."
+      );
+    }
+    let url;
+    try {
+      url = new URL(raw.trim());
+    } catch {
+      throw new Error(`Build-time validation error: NEXT_PUBLIC_API_BASE_URL is not a valid URL: "${raw}".`);
+    }
+    if (url.protocol !== "https:") {
+      throw new Error(`Build-time validation error: NEXT_PUBLIC_API_BASE_URL must use https://, got "${url.protocol}".`);
+    }
+    const isLoopback =
+      url.hostname === "localhost" ||
+      url.hostname === "127.0.0.1" ||
+      url.hostname === "0.0.0.0" ||
+      url.hostname.endsWith(".local");
+    if (isLoopback) {
+      throw new Error("Build-time validation error: NEXT_PUBLIC_API_BASE_URL cannot use a localhost/loopback destination in hosted builds.");
+    }
+    if (url.username || url.password) {
+      throw new Error("Build-time validation error: NEXT_PUBLIC_API_BASE_URL must not contain embedded credentials.");
+    }
+    if ((url.pathname && url.pathname !== "/") || url.search || url.hash) {
+      throw new Error("Build-time validation error: NEXT_PUBLIC_API_BASE_URL must be a pure origin without path, query or fragment.");
+    }
+  } else if (raw && raw.trim()) {
+    let url;
+    try {
+      url = new URL(raw.trim());
+    } catch {
+      throw new Error(`Build-time validation error: NEXT_PUBLIC_API_BASE_URL is not a valid URL: "${raw}".`);
+    }
+    if (url.username || url.password) {
+      throw new Error("Build-time validation error: NEXT_PUBLIC_API_BASE_URL must not contain embedded credentials.");
+    }
+    if ((url.pathname && url.pathname !== "/") || url.search || url.hash) {
+      throw new Error("Build-time validation error: NEXT_PUBLIC_API_BASE_URL must be a pure origin without path, query or fragment.");
+    }
+  }
+}
+
+validateBuildApiOrigin();
+
 const nextConfig = {
   images: {
     remotePatterns: [
@@ -10,33 +62,4 @@ const nextConfig = {
   },
 };
 
-const { PHASE_PRODUCTION_BUILD } = require("next/constants");
-
-// Netlify builds inline NEXT_PUBLIC_API_BASE_URL into the browser bundle, so an
-// http/localhost value there would silently break every API call. Next 15 no
-// longer fails the build when src/lib/config.ts throws during static
-// generation, so the same check runs here, in the main build process. It is
-// limited to the production-build phase on Netlify so it can never affect a
-// running site or local builds.
-function assertNetlifyApiBase() {
-  const raw = (process.env.NEXT_PUBLIC_API_BASE_URL || "").trim();
-  let parsed;
-  try {
-    parsed = new URL(raw);
-  } catch {
-    throw new Error("NEXT_PUBLIC_API_BASE_URL must be a valid absolute URL for Netlify builds.");
-  }
-  const isLocal = ["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname);
-  if (parsed.protocol !== "https:" || isLocal) {
-    throw new Error(
-      "NEXT_PUBLIC_API_BASE_URL must be an https:// backend origin (not localhost) for Netlify builds."
-    );
-  }
-}
-
-module.exports = (phase) => {
-  if (phase === PHASE_PRODUCTION_BUILD && process.env.NETLIFY === "true") {
-    assertNetlifyApiBase();
-  }
-  return nextConfig;
-};
+module.exports = nextConfig;
