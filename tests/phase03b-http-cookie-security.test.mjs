@@ -100,7 +100,7 @@ test("T01 — exact direct pins and lock resolutions are limited to the approved
   assert.equal(manifest.dependencies["js-cookie"], "3.0.8");
   assert.equal(lock.packages["node_modules/axios"].version, "1.20.0");
   assert.equal(lock.packages["node_modules/js-cookie"].version, "3.0.8");
-  assert.equal(manifest.dependencies.next, "15.5.28");
+  assert.equal(manifest.dependencies.next, "15.5.29");
   assert.equal(manifest.dependencies.react, "19.2.9");
   assert.equal(manifest.dependencies["react-dom"], "19.2.9");
   assert.equal(manifest.dependencies.jspdf, "4.2.1");

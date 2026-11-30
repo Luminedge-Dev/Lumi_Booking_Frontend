@@ -481,13 +481,13 @@ test("T13 — OAuth sign-out is NOT claimed as verified: the OAuth path must sta
 });
 
 test("T14 — behaviour stays compatible with the pinned Next.js 15 / React 19 stack", async () => {
-  assert.equal(packageJson.dependencies.next, "15.5.28", "Next.js version changed");
+  assert.equal(packageJson.dependencies.next, "15.5.29", "Next.js version changed");
   assert.equal(packageJson.dependencies.react, "19.2.9", "React major changed");
   assert.equal(packageJson.dependencies["react-dom"], "19.2.9", "React DOM major changed");
   assert.match(packageJson.dependencies["next-auth"], /^4\.24\./, "NextAuth major changed");
   assert.equal(
     packageJson.devDependencies["eslint-config-next"],
-    "15.5.28",
+    "15.5.29",
     "eslint-config-next must track the pinned Next.js version"
   );
 

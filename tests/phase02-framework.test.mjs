@@ -1,4 +1,4 @@
-// Phase 02 — Next.js 15.5.28 + React 19.2.9 framework and dependency alignment.
+// Phase 02 — Next.js 15.5.29 + React 19.2.9 framework and dependency alignment.
 //
 // Deterministic, source-level assertions only: no browser, no network, no
 // database. These tests pin the upgraded stack, prove the Next.js 15 async
@@ -56,9 +56,9 @@ const CLIENT_PARAM_PAGES = [
   "src/app/(withTEACHER)/teacher/teacherTRF/[scheduleId]/page.tsx",
 ];
 
-test("T01 — the framework is pinned to the security-patched Next.js 15.5.28 / React 19.2.9", () => {
-  assert.equal(dep("next"), "15.5.28", "next must be 15.5.28");
-  assert.equal(devDep("eslint-config-next"), "15.5.28", "eslint-config-next must track Next");
+test("T01 — the framework is pinned to the security-patched Next.js 15.5.29 / React 19.2.9", () => {
+  assert.equal(dep("next"), "15.5.29", "next must be 15.5.29");
+  assert.equal(devDep("eslint-config-next"), "15.5.29", "eslint-config-next must track Next");
   assert.equal(dep("react"), "19.2.9", "react must be the patched 19.2.9");
   assert.equal(dep("react-dom"), "19.2.9", "react-dom must be the patched 19.2.9");
   assert.match(devDep("@types/react"), /^~19\./, "@types/react must be React 19");
@@ -100,10 +100,10 @@ test("T03 — every other React-dependent dependency keeps a React 19-compatible
 
 test("T04 — the lockfile resolves the framework and libraries to those exact versions", () => {
   const expected = {
-    next: "15.5.28",
+    next: "15.5.29",
     react: "19.2.9",
     "react-dom": "19.2.9",
-    "eslint-config-next": "15.5.28",
+    "eslint-config-next": "15.5.29",
     "react-chartjs-2": "5.3.1",
     "react-datepicker": "7.6.0",
     "react-hook-form": "7.52.2",

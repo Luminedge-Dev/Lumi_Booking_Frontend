@@ -161,13 +161,13 @@ test("T06 — html2canvas and jspdf-autotable stay scoped to their own surfaces"
 test("T07 — the approved Phase 03B pins leave the framework and PDF stack unchanged", () => {
   assert.equal(dep("axios"), "1.20.0", "axios must stay at the approved Phase 03B pin");
   assert.equal(dep("js-cookie"), "3.0.8", "js-cookie must stay at the approved Phase 03B pin");
-  assert.equal(dep("next"), "15.5.28", "Next.js must stay at the Phase 02 pin");
+  assert.equal(dep("next"), "15.5.29", "Next.js must stay at the Phase 02 pin");
   assert.equal(dep("react"), "19.2.9", "React must stay at the Phase 02 pin");
   assert.equal(dep("react-dom"), "19.2.9", "react-dom must stay at the Phase 02 pin");
   assert.equal(dep("next-auth"), "4.24.15", "NextAuth must not move in Phase 03A");
   assert.equal(locked("axios").version, "1.20.0");
   assert.equal(locked("js-cookie").version, "3.0.8");
-  assert.equal(locked("next").version, "15.5.28");
+  assert.equal(locked("next").version, "15.5.29");
   assert.equal(locked("react").version, "19.2.9");
 });
 
