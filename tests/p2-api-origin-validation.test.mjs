@@ -551,3 +551,52 @@ test("P2-E-C1: guards keep their existing contracts and add no dependency", asyn
     );
   });
 });
+
+// ---------------------------------------------------------------------------
+// 7. IPv4-translated IPv6 (::ffff:0:0/96) - LUM-I76
+// ---------------------------------------------------------------------------
+//
+// `::ffff:0:a.b.c.d` is the deprecated IPv4-translated prefix. The URL parser
+// normalises it to `[::ffff:0:hhhh:hhhh]`, whose hextets are
+// [0, 0, 0, 0, 0xffff, 0, hi, lo] - distinct from the mapped form
+// (hextet 5 = 0xffff). Both guards must judge it by the IPv4 address it embeds,
+// while non-prohibited embedded addresses and local development stay accepted.
+
+const translatedIpv6Cases = [
+  { origin: "https://[::ffff:0:127.0.0.1]", decision: "reject", note: "translated loopback (dotted-decimal spelling)" },
+  { origin: "https://[::ffff:0:7f00:1]", decision: "reject", note: "translated loopback (normalised hex)" },
+  { origin: "https://[::ffff:0:127.0.0.2]", decision: "reject", note: "translated address elsewhere in 127/8" },
+  { origin: "https://[::ffff:0:7f00:ff]", decision: "reject", note: "translated 127/8 address in hex" },
+  { origin: "https://[::ffff:0:0.0.0.0]", decision: "reject", note: "translated embedded unspecified IPv4" },
+  { origin: "https://[::ffff:0:0:0]", decision: "reject", note: "translated embedded unspecified in hex" },
+  { origin: "https://[::ffff:0:192.0.2.1]", decision: "accept", note: "translated non-prohibited IPv4 (TEST-NET-1)" },
+  { origin: "https://[::ffff:0:c000:201]", decision: "accept", note: "translated non-prohibited IPv4 in hex" },
+  { origin: "https://[::ffff:127.0.0.1]", decision: "reject", note: "existing mapped loopback control" },
+  { origin: "https://[::ffff:7f00:1]", decision: "reject", note: "existing mapped loopback control in hex" },
+  { origin: "https://[::127.0.0.1]", decision: "reject", note: "existing compatible loopback control" },
+  { origin: "https://api.c1.example.test", decision: "accept", note: "legitimate synthetic HTTPS hostname" },
+];
+
+test("P2-SEC-C1: IPv4-translated IPv6 is judged by its embedded address in both guards", async (t) => {
+  for (const { origin, decision, note } of translatedIpv6Cases) {
+    await t.test(`${origin} (${note})`, () => {
+      caseRunner({
+        id: `TRANSLATED-${origin}`,
+        env: { NETLIFY: "true", [ORIGIN]: origin },
+        target: "both",
+        decision,
+        ...(decision === "reject" ? { reason: HOSTED_REASON } : {}),
+      });
+    });
+  }
+
+  await t.test("local development keeps accepting an explicit translated loopback origin", () => {
+    caseRunner({
+      id: "DEV-translated-loopback",
+      env: { NODE_ENV: "development", [ORIGIN]: "http://[::ffff:0:7f00:1]:5000" },
+      target: "resolver",
+      decision: "accept",
+      expectedValue: "http://[::ffff:0:7f00:1]:5000",
+    });
+  });
+});

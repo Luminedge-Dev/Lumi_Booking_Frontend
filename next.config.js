@@ -61,12 +61,19 @@ function isProhibitedIpv6(literal) {
     return hextets[7] === 0 || hextets[7] === 1;
   }
 
-  // IPv4-mapped (::ffff:a.b.c.d) and IPv4-compatible (::a.b.c.d) addresses are
-  // judged by the IPv4 address they embed.
+  // IPv4-mapped (::ffff:a.b.c.d), IPv4-compatible (::a.b.c.d) and the
+  // deprecated IPv4-translated (::ffff:0:a.b.c.d, ::ffff:0:0/96) forms are
+  // judged by the IPv4 address they embed. The translated form carries 0xffff
+  // in hextet 4 with hextet 5 zero, so it is a third arrangement rather than a
+  // variant of the mapped form.
   const mapped =
     hextets.slice(0, 5).every((hextet) => hextet === 0) && hextets[5] === 0xffff;
   const compatible = hextets.slice(0, 6).every((hextet) => hextet === 0);
-  if (mapped || compatible) {
+  const translated =
+    hextets.slice(0, 4).every((hextet) => hextet === 0) &&
+    hextets[4] === 0xffff &&
+    hextets[5] === 0;
+  if (mapped || compatible || translated) {
     const embedded = [
       hextets[6] >> 8,
       hextets[6] & 0xff,
