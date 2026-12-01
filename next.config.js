@@ -154,14 +154,52 @@ function validateBuildApiOrigin() {
 
 validateBuildApiOrigin();
 
+/**
+ * Remote image policy (P2-SEC-IMG1-C1).
+ *
+ * The application renders exactly five remote images, all of them literal
+ * constants in tracked source: the four course thumbnails (each referenced on
+ * both imgbb hostnames) and the single 404 illustration. No API response, form
+ * field or user input can supply an image URL, so this list is closed.
+ *
+ * Every pattern pins protocol, hostname, port, pathname and search. No wildcard
+ * hostname, wildcard pathname or catch-all entry is permitted: an unrelated
+ * HTTPS host must be rejected by `/_next/image` rather than fetched.
+ */
+const COURSE_IMAGE_HOSTS = ["i.ibb.co", "i.ibb.co.com"];
+const COURSE_IMAGE_PATHS = [
+  "/MPBCMfb/ielts.webp",
+  "/4mrhCkN/pte.webp",
+  "/SX7t52h/gre.webp",
+  "/vjyL3QC/toefl.webp",
+];
+const NOT_FOUND_IMAGE = {
+  hostname: "getpublii.com",
+  pathname: "/docs/media/posts/30/404-error-page.png",
+};
+
+const remoteImagePatterns = [
+  ...COURSE_IMAGE_HOSTS.flatMap((hostname) =>
+    COURSE_IMAGE_PATHS.map((pathname) => ({
+      protocol: "https",
+      hostname,
+      port: "",
+      pathname,
+      search: "",
+    }))
+  ),
+  {
+    protocol: "https",
+    hostname: NOT_FOUND_IMAGE.hostname,
+    port: "",
+    pathname: NOT_FOUND_IMAGE.pathname,
+    search: "",
+  },
+];
+
 const nextConfig = {
   images: {
-    remotePatterns: [
-      {
-        protocol: "https",
-        hostname: "**",
-      },
-    ],
+    remotePatterns: remoteImagePatterns,
   },
 };
 
