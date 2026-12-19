@@ -1187,6 +1187,479 @@ async function waitDownload(dir, before) {
   return null;
 }
 
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function cropRaster(image, x, y, width, height) {
+  if (!image || !image.data || !image.width || !image.height) {
+    throw new Error("cropRaster: invalid source raster");
+  }
+  const channels = image.channels;
+  const x0 = Math.max(0, Math.min(image.width - 1, Math.round(x)));
+  const y0 = Math.max(0, Math.min(image.height - 1, Math.round(y)));
+  const w = Math.max(1, Math.min(Math.round(width), image.width - x0));
+  const h = Math.max(1, Math.min(Math.round(height), image.height - y0));
+  const data = Buffer.alloc(w * h * channels);
+  for (let row = 0; row < h; row += 1) {
+    const sourceStart = ((y0 + row) * image.width + x0) * channels;
+    image.data.copy(data, row * w * channels, sourceStart, sourceStart + w * channels);
+  }
+  return { width: w, height: h, channels, data };
+}
+
+const TRF_FIELD_LABELS = [
+  "Family Name",
+  "First Name",
+  "Centre Name",
+  "Scheme Code",
+  "Result Publishing Date",
+  "Date of Birth",
+  "Test Date",
+  "Listening",
+  "Reading",
+  "Writing",
+  "Speaking",
+  "Overall Band Score",
+];
+
+// The student TRF PDF capture clones each [data-trf-page] and injects the
+// page's own print stylesheet (padding/line-height/border overrides). Applying
+// that same reviewed stylesheet to the live DOM only for the reference
+// screenshot makes the CDP screenshot reflect the actual PDF source layout.
+// This is a measurement aid only; it does not change application code/state
+// and is removed before any export button is clicked.
+const TRF_PRINT_REFERENCE_CSS = `
+    *, *::before, *::after {
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+      box-sizing: border-box;
+      color: #000 !important;
+      text-shadow: none !important;
+      box-shadow: none !important;
+    }
+    .pdf-mt-2 { margin-top: 0.5rem !important; }
+    *:not(.keep-bg):not(.keep-bg-diag) { background-image: none !important; }
+    *:not(.keep-bg):not(.keep-bg-diag)::before { background-image: none !important; }
+    *:not(.keep-bg):not(.keep-bg-diag)::after  { background-image: none !important; }
+    html, body { margin: 0; padding: 0; background: #fff !important; overflow: visible; }
+    [data-trf-page] {
+      width: 794px; height: 1123px;
+      background: #fff; border: 1px solid #000;
+      page-break-after: always; overflow: hidden;
+      padding: 20px;
+    }
+    [data-trf-page] label, [data-trf-page] .field-label { margin-right: 8px !important; }
+    [data-trf-page] label + div,
+    [data-trf-page] .field-label + div,
+    [data-trf-page] label + .pdf-value { margin-left: 8px !important; }
+    [data-trf-page] .pdf-field,
+    [data-trf-page] .border.bg-gray-50,
+    [data-trf-page] .tabular-nums,
+    [data-trf-page] td > .bg-gray-50 {
+      padding: 6px 10px !important;
+      line-height: 1.25 !important;
+      min-height: 24px !important;
+      display: flex !important;
+      align-items: center !important;
+    }
+    [data-trf-page] input,
+    [data-trf-page] textarea,
+    [data-trf-page] select {
+      padding-left: 6px !important;
+      padding-right: 6px !important;
+      box-sizing: border-box !important;
+      margin-left: 0 !important;
+      margin-right: 0 !important;
+    }
+    img { image-rendering: -webkit-optimize-contrast; max-width: 100%; height: auto; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border: 1px solid #000 !important; padding: 4px; }
+    hr { border: 0; border-top: 1px solid #000 !important; margin: 0; }
+    .bg-gray-50 { background: #fff !important; }
+    .text-red-600 { color: #ff0000 !important; }
+    .keep-bg, .keep-bg-diag {
+      background-repeat: repeat !important;
+      background-size: 8px 8px !important;
+      background-position: 0 0 !important;
+    }
+`;
+
+/**
+ * Capture a full-page CDP screenshot of the rendered TRF and crop the two
+ * [data-trf-page] elements plus the key data fields. This is the "expected
+ * rendered source" used for raster correspondence checks; no OCR is claimed.
+ */
+// FinalTRFPage's reviewed print stylesheet (the component does not override the
+// page padding; its onclone pass substitutes static field boxes for controls).
+// Used only as the reference raster measurement stylesheet for PDF8.
+const FINAL_TRF_PRINT_REFERENCE_CSS = `
+      *, *::before, *::after {
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+        text-shadow: none !important;
+        box-shadow: none !important;
+      }
+      * { color: #000; }
+      .text-red-600,
+      .pdf-data-value,
+      .pdf-field.text-red-600,
+      [data-trf-page] .text-red-600,
+      [data-trf-page] .pdf-data-value {
+        color: #dc0000 !important;
+      }
+      div.bg-gray-50,
+      div.pdf-data-value,
+      .pdf-field {
+        display: flex !important;
+        align-items: center !important;
+        justify-content: flex-start !important;
+      }
+      .pdf-mt-2 { margin-top: 0.5rem !important; }
+      .pdf-mb-1 { margin-bottom: 0.5rem !important; }
+      *:not(.keep-bg):not(.keep-bg-diag) { background-image: none !important; }
+      *:not(.keep-bg):not(.keep-bg-diag)::before { background-image: none !important; }
+      *:not(.keep-bg):not(.keep-bg-diag)::after  { background-image: none !important; }
+      html, body { margin: 0; padding: 0; background: #fff !important; overflow: visible; }
+      [data-trf-page] {
+        width: 794px; height: 1123px;
+        background: #fff; border: 1px solid #000;
+        page-break-after: always; overflow: hidden;
+      }
+      .pdf-field { white-space: pre-wrap !important; }
+      img { image-rendering: -webkit-optimize-contrast; max-width: 100%; height: auto; }
+      table { border-collapse: collapse; width: 100%; }
+      th, td { border: 1px solid #000 !important; padding: 4px; }
+      hr { border: 0; border-top: 1px solid #000 !important; margin: 0; }
+      .bg-gray-50 { background: #fff !important; }
+      .keep-bg, .keep-bg-diag {
+        background-repeat: repeat !important;
+        background-size: 8px 8px !important;
+        background-position: 0 0 !important;
+      }
+`;
+
+async function captureTrfReference(
+  selectors = ['[data-trf-page="1"]', '[data-trf-page="2"]'],
+  { cssText = TRF_PRINT_REFERENCE_CSS } = {}
+) {
+  await send("Emulation.setDeviceMetricsOverride", {
+    width: 1280,
+    height: 1200,
+    deviceScaleFactor: 1,
+    mobile: false,
+  });
+  try {
+    if (cssText) {
+      await evaluate(
+        `(function(css){
+           let el=document.getElementById("trf-reference-print");
+           if(!el){el=document.createElement("style");el.id="trf-reference-print";document.head.appendChild(el);}
+           el.textContent=css;
+         })(${JSON.stringify(cssText)})`
+      );
+      await delay(300);
+    }
+    await evaluate(`window.scrollTo(0, 0)`);
+    const metrics = await send("Page.getLayoutMetrics");
+    const content = metrics.cssContentSize || metrics.contentSize || {};
+    const width = Math.max(1, Math.ceil(content.width || 1280));
+    const height = Math.max(1, Math.ceil(content.height || 1200));
+    const shot = await send("Page.captureScreenshot", {
+      format: "png",
+      fromSurface: true,
+      captureBeyondViewport: true,
+      clip: { x: 0, y: 0, width, height, scale: 1 },
+    });
+    const full = decodePng(Buffer.from(shot.data, "base64"));
+    const layout = await evaluate(`(function(selectors){
+      const pages = selectors.map((sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { x: r.left + window.scrollX, y: r.top + window.scrollY, width: r.width, height: r.height };
+      });
+      const pageElements = selectors.map((sel) => document.querySelector(sel));
+      const labels = ${JSON.stringify(TRF_FIELD_LABELS)};
+      const pageEl = document.querySelector(selectors[0]);
+      const fields = {};
+      if (pageEl) {
+        const pageRect = pageEl.getBoundingClientRect();
+        const nodes = [...pageEl.querySelectorAll("label, span")];
+        for (const label of labels) {
+          const wanted = label.toLowerCase().replace(/\\s+/g, " ");
+          const el = nodes.find((node) => node.textContent.replace(/\\s+/g, " ").trim().toLowerCase() === wanted);
+          if (!el) continue;
+          let box = el.nextElementSibling;
+          if (!box && el.parentElement) box = el.parentElement.querySelector("div");
+          if (!box) continue;
+          const r = box.getBoundingClientRect();
+          fields[label] = {
+            pageIndex: 0,
+            x: r.left - pageRect.left,
+            y: r.top - pageRect.top,
+            width: r.width,
+            height: r.height,
+            text: (box.textContent || "").replace(/\\s+/g, " ").trim(),
+          };
+        }
+      }
+      for (const name of ["listeningFeedback", "readingFeedback", "writingTask1Feedback", "writingTask2Feedback", "feedback.speakingNotes"]) {
+        const el = document.querySelector('[name="' + name + '"]');
+        if (!el) continue;
+        const ownerPage = pageElements.findIndex((page) => page && page.contains(el));
+        if (ownerPage < 0 || !pageElements[ownerPage]) continue;
+        const pageRect = pageElements[ownerPage].getBoundingClientRect();
+        const r = el.getBoundingClientRect();
+        fields[name] = {
+          pageIndex: ownerPage,
+          x: r.left - pageRect.left,
+          y: r.top - pageRect.top,
+          width: r.width,
+          height: r.height,
+          text: String(el.value || "").replace(/\\s+/g, " ").trim(),
+        };
+      }
+      return { pages, fields };
+    })(${JSON.stringify(selectors)})`);
+    const pages = (layout.pages || []).map((rect) => {
+      if (!rect || !rect.width || !rect.height) return null;
+      return cropRaster(full, rect.x, rect.y, rect.width, rect.height);
+    });
+    return { pageRects: layout.pages, pages, fields: layout.fields || {} };
+  } finally {
+    await evaluate(
+      `(function(){const el=document.getElementById("trf-reference-print"); if(el) el.remove();})()`
+    ).catch(() => {});
+    await delay(150);
+    await send("Emulation.clearDeviceMetricsOverride").catch(() => {});
+  }
+}
+
+function downsampleRaster(image, targetWidth, targetHeight) {
+  const channels = image.channels;
+  const width = Math.max(1, Math.round(targetWidth));
+  const height = Math.max(1, Math.round(targetHeight));
+  const data = Buffer.alloc(width * height * channels);
+  const fx = image.width / width;
+  const fy = image.height / height;
+  for (let ty = 0; ty < height; ty += 1) {
+    const y0 = Math.floor(ty * fy);
+    const y1 = Math.max(y0 + 1, Math.min(image.height, Math.floor((ty + 1) * fy)));
+    for (let tx = 0; tx < width; tx += 1) {
+      const x0 = Math.floor(tx * fx);
+      const x1 = Math.max(x0 + 1, Math.min(image.width, Math.floor((tx + 1) * fx)));
+      for (let c = 0; c < channels; c += 1) {
+        let sum = 0;
+        let count = 0;
+        for (let y = y0; y < y1; y += 1) {
+          for (let x = x0; x < x1; x += 1) {
+            sum += image.data[(y * image.width + x) * channels + c];
+            count += 1;
+          }
+        }
+        data[(ty * width + tx) * channels + c] = Math.round(sum / Math.max(1, count));
+      }
+    }
+  }
+  return { width, height, channels, data };
+}
+
+function rasterToGray(image) {
+  const channels = image.channels;
+  const gray = new Float64Array(image.width * image.height);
+  for (let i = 0; i < gray.length; i += 1) {
+    const offset = i * channels;
+    gray[i] =
+      channels === 1 || channels === 2
+        ? image.data[offset]
+        : 0.299 * image.data[offset] + 0.587 * image.data[offset + 1] + 0.114 * image.data[offset + 2];
+  }
+  return { width: image.width, height: image.height, data: gray };
+}
+
+function grayPatch(page, x, y, width, height) {
+  const x0 = Math.max(0, Math.min(page.width - 1, Math.round(x)));
+  const y0 = Math.max(0, Math.min(page.height - 1, Math.round(y)));
+  const w = Math.max(1, Math.min(Math.round(width), page.width - x0));
+  const h = Math.max(1, Math.min(Math.round(height), page.height - y0));
+  const data = new Float64Array(w * h);
+  for (let row = 0; row < h; row += 1) {
+    const start = (y0 + row) * page.width + x0;
+    for (let col = 0; col < w; col += 1) data[row * w + col] = page.data[start + col];
+  }
+  return { width: w, height: h, data };
+}
+
+function pearsonCorrelation(a, b) {
+  const n = Math.min(a.length, b.length);
+  if (n === 0) return null;
+  let meanA = 0;
+  let meanB = 0;
+  for (let i = 0; i < n; i += 1) {
+    meanA += a[i];
+    meanB += b[i];
+  }
+  meanA /= n;
+  meanB /= n;
+  let numerator = 0;
+  let varianceA = 0;
+  let varianceB = 0;
+  for (let i = 0; i < n; i += 1) {
+    const da = a[i] - meanA;
+    const db = b[i] - meanB;
+    numerator += da * db;
+    varianceA += da * da;
+    varianceB += db * db;
+  }
+  if (varianceA === 0 || varianceB === 0) return null;
+  return numerator / Math.sqrt(varianceA * varianceB);
+}
+
+/**
+ * Align a rendered DOM field crop against the downloaded PDF page raster.
+ * html2canvas and the live browser differ slightly in vertical text baseline
+ * inside styled boxes, so a small +/-12px alignment search is allowed; the
+ * aligned PDF patch is then used unchanged against the wrong-schedule DOM.
+ */
+function matchFieldTemplate(refPageGray, pdfPageGray, x, y, width, height, searchRange = 12) {
+  const template = grayPatch(refPageGray, x, y, width, height);
+  let best = { correlation: -2, dx: 0, dy: 0 };
+  const evaluateShift = (dx, dy) => {
+    const candidate = grayPatch(pdfPageGray, x + dx, y + dy, width, height);
+    const correlation = pearsonCorrelation(template.data, candidate.data);
+    return typeof correlation === "number" ? correlation : -2;
+  };
+  for (let dy = -searchRange; dy <= searchRange; dy += 2) {
+    for (let dx = -searchRange; dx <= searchRange; dx += 2) {
+      const correlation = evaluateShift(dx, dy);
+      if (correlation > best.correlation) best = { correlation, dx, dy };
+    }
+  }
+  const coarse = { ...best };
+  for (let dy = coarse.dy - 1; dy <= coarse.dy + 1; dy += 1) {
+    for (let dx = coarse.dx - 1; dx <= coarse.dx + 1; dx += 1) {
+      const correlation = evaluateShift(dx, dy);
+      if (correlation > best.correlation) best = { correlation, dx, dy };
+    }
+  }
+  return best;
+}
+
+function analyzeTrfRasterPdf(file, reference, wrongReference = null) {
+  const info = analyzePdfFileWithRasters(file);
+  const actualPages = info.rasterImages || [];
+  const expectedPages = (reference && reference.pages) || [];
+  const grid = (images, cols = 64, rows = 90) =>
+    images.map((image) => (image ? rasterToLumaGrid(image, cols, rows) : null));
+  const actualGrids = grid(actualPages);
+  const expectedGrids = grid(expectedPages);
+  const wrongGrids = wrongReference && wrongReference.pages ? grid(wrongReference.pages) : null;
+  const pageCorrelations = actualGrids.map((entry, index) => ({
+    expected: lumaGridCorrelation(entry, expectedGrids[index]),
+    wrong: wrongGrids ? lumaGridCorrelation(entry, wrongGrids[index]) : null,
+  }));
+  const correlationEvaluation = evaluateRasterCorrespondence({
+    actual: actualGrids,
+    expected: expectedGrids,
+    minCorrelation: 0.55,
+  });
+
+  const refGrayPages = expectedPages.map((image) => (image ? rasterToGray(image) : null));
+  const wrongGrayPages =
+    wrongReference && wrongReference.pages
+      ? wrongReference.pages.map((image) => (image ? rasterToGray(image) : null))
+      : null;
+  const pdfGrayPages = actualPages.map((image, index) => {
+    const refPage = expectedPages[index];
+    if (!image || !refPage) return null;
+    return rasterToGray(downsampleRaster(image, refPage.width, refPage.height));
+  });
+
+  const fieldCorrelations = {};
+  if (reference && reference.fields) {
+    for (const [label, field] of Object.entries(reference.fields || {})) {
+      if (!field || !(field.width > 4) || !(field.height > 4)) continue;
+      const pageIndex = Number.isInteger(field.pageIndex) ? field.pageIndex : 0;
+      const refGray = refGrayPages[pageIndex];
+      const pdfGray = pdfGrayPages[pageIndex];
+      if (!refGray || !pdfGray) continue;
+      const pad = 4;
+      const x = field.x + pad;
+      const y = field.y + pad;
+      const width = Math.max(4, field.width - pad * 2);
+      const height = Math.max(4, field.height - pad * 2);
+      const best = matchFieldTemplate(refGray, pdfGray, x, y, width, height, 12);
+      let wrong = null;
+      let wrongText = null;
+      const wrongField =
+        wrongReference && wrongReference.fields ? wrongReference.fields[label] : null;
+      if (wrongField) {
+        const wrongPageIndex = Number.isInteger(wrongField.pageIndex)
+          ? wrongField.pageIndex
+          : pageIndex;
+        const wrongGray = wrongGrayPages ? wrongGrayPages[wrongPageIndex] : null;
+        if (wrongGray) {
+          const wrongPatch = grayPatch(
+            wrongGray,
+            wrongField.x + pad,
+            wrongField.y + pad,
+            width,
+            height
+          );
+          const alignedPdf = grayPatch(
+            pdfGray,
+            x + best.dx,
+            y + best.dy,
+            width,
+            height
+          );
+          wrong = pearsonCorrelation(alignedPdf.data, wrongPatch.data);
+          wrongText = wrongField.text;
+        }
+      }
+      fieldCorrelations[label] = {
+        same: best.correlation,
+        wrong,
+        shift: { dx: best.dx, dy: best.dy },
+        text: field.text,
+        wrongText,
+        pageIndex,
+      };
+    }
+  }
+  return { info, actualPages, pageCorrelations, correlationEvaluation, fieldCorrelations };
+}
+
+async function downloadPdfViaButton(label, buttonText = "Download PDF") {
+  const dir = path.join(DOWNLOAD_DIR, `pdf-${label}`);
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
+  await send("Page.setDownloadBehavior", { behavior: "allow", downloadPath: dir }).catch(() => {});
+  const before = new Set(fs.readdirSync(dir));
+  const clicked = await clickText(buttonText, "button");
+  if (!clicked) throw new Error(`PDF download button "${buttonText}" not found for ${label}`);
+  const file = await waitDownload(dir, before);
+  if (file) {
+    let lastSize = -1;
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      const size = fs.existsSync(file) ? fs.statSync(file).size : 0;
+      if (size > 0 && size === lastSize) break;
+      lastSize = size;
+      await delay(150);
+    }
+  }
+  return file;
+}
+
+function rasterSignature(image) {
+  return crypto
+    .createHash("sha256")
+    .update(`${image.width}x${image.height}:${image.channels}:`)
+    .update(image.data)
+    .digest("hex")
+    .slice(0, 16)
+    .toUpperCase();
+}
+
 async function a2(record) {
   fs.rmSync(DOWNLOAD_DIR, { recursive: true, force: true });
   fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
@@ -1224,19 +1697,153 @@ async function a2(record) {
   if (tablePdf) {
     const info = await pdfInfo(tablePdf);
     check(record, "table PDF has a valid structure", info.magic && info.pages >= 1 && info.bytes > 1000, info);
+    const tableInfo = analyzePdfFile(tablePdf);
+    const text = tableInfo.text.toLowerCase();
+    const textCompact = text.replace(/\s+/g, "");
+    const requiredColumns = [
+      "List",
+      "User Name",
+      "Email",
+      "Phone",
+      "Transaction ID",
+      "Passport Number",
+      "Test Type",
+      "Test System",
+      "Purchased",
+      "Attend",
+    ];
+    const missingColumns = requiredColumns.filter(
+      (column) => !textCompact.includes(column.toLowerCase().replace(/\s+/g, ""))
+    );
+    check(
+      record,
+      "admin schedule/detail PDF contains the expected table columns",
+      missingColumns.length === 0,
+      missingColumns
+    );
+    const expectedValues = [
+      "Booking Details",
+      "Test Name: IELTS",
+      "P2H Eligible Student",
+      "eligible.p2h@example.test",
+      "TXN-P2H-E1",
+      "P2H-PASS-01",
+      "P2H Ineligible Student",
+      "ineligible.p2h@example.test",
+      "TXN-P2H-I1",
+      "P2H-PASS-03",
+    ];
+    const forbiddenValues = [
+      "P2H Home Student",
+      "P2H Stale Student",
+      "P2H Other Student",
+      "P2H Unregistered Student",
+      "TXN-P2H-H1",
+      "TXN-P2H-O1",
+      "TXN-P2H-S1",
+      "P2H-PASS-02",
+      "P2H-PASS-04",
+      "P2H-PASS-05",
+    ];
+    const missingValues = expectedValues.filter((value) => !text.includes(value.toLowerCase()));
+    const leakedValues = forbiddenValues.filter((value) => text.includes(value.toLowerCase()));
+    check(
+      record,
+      "admin schedule/detail PDF contains the authorised s1 synthetic student records",
+      missingValues.length === 0,
+      missingValues
+    );
+    check(
+      record,
+      "admin schedule/detail PDF excludes unrelated synthetic identities",
+      leakedValues.length === 0,
+      leakedValues
+    );
+    record.evidence.adminTablePdf = {
+      bytes: tableInfo.bytes,
+      pages: tableInfo.pages,
+      extractableTextLength: tableInfo.text.length,
+      missingColumns,
+      missingValues,
+      leakedValues,
+    };
   }
 
   await authAs(tokens.eligible);
-  await navigate(`${FE}/dashboard/trf`, { settle: 3000 });
-  await waitText("Download PDF", 30000);
+  await navigate(`${FE}/dashboard/trf?scheduleId=${schedules.s1._id}`, { settle: 1500 });
+  await waitFor(
+    `(function(){const b=[...document.querySelectorAll("button")].find(x=>/Download PDF/i.test(x.innerText||""));const t=document.body?document.body.innerText:"";return document.querySelectorAll('[data-trf-page]').length===2 && b && !b.disabled && t.includes("P2H Synthetic Centre") && t.includes("P2H-SCHEME");})()`,
+    30000,
+    "student TRF ready for s1"
+  );
+  const studentTrfState = await evaluate(
+    `(function(){
+       const raw=document.body?document.body.innerText:"";
+       const t=raw.replace(/[\\u2010-\\u2015]/g,"-");
+       const select=document.querySelector("#trf-schedule");
+       return {
+         candidate: raw.includes("P2H") && raw.includes("Eligible Student"),
+         centre:t.includes("P2H Synthetic Centre"),
+         scheme:t.includes("P2H-SCHEME"),
+         comments:t.includes("Synthetic P2H Admin Comment"),
+         overall:t.includes("7.0"),
+         placeholder:/YYYY-MM-DD/.test(t),
+         forbidden:/P2H (Home|Ineligible|Stale|Other|Unregistered) Student/.test(raw),
+         scheduleValue: select ? select.value : null,
+       };
+     })()`
+  );
+  check(
+    record,
+    "student TRF page renders verified synthetic schedule data before export",
+    studentTrfState.candidate &&
+      studentTrfState.centre &&
+      studentTrfState.scheme &&
+      studentTrfState.comments &&
+      studentTrfState.overall &&
+      !studentTrfState.placeholder &&
+      !studentTrfState.forbidden &&
+      studentTrfState.scheduleValue === schedules.s1._id,
+    studentTrfState
+  );
+  const studentReference = await captureTrfReference();
   const before2 = new Set(fs.readdirSync(DOWNLOAD_DIR));
   await clickText("Download PDF", "button");
   const trfPdf = await waitDownload(DOWNLOAD_DIR, before2);
   record.evidence.trf = { pdf: trfPdf, files: fs.readdirSync(DOWNLOAD_DIR) };
   check(record, "html2canvas TRF export produced a file", Boolean(trfPdf), trfPdf);
   if (trfPdf) {
+    await delay(400);
     const info = await pdfInfo(trfPdf);
     check(record, "TRF PDF has a valid multi-page structure", info.magic && info.pages >= 2 && info.bytes > 1000, info);
+    const analysis = analyzeTrfRasterPdf(trfPdf, studentReference);
+    check(
+      record,
+      "student TRF PDF filename reflects the verified candidate",
+      path.basename(trfPdf).toLowerCase() === "ielts_trf_p2h.pdf",
+      path.basename(trfPdf)
+    );
+    check(
+      record,
+      "student TRF raster pages correspond to the rendered verified DOM pages",
+      analysis.correlationEvaluation.ok && analysis.actualPages.length >= 2,
+      {
+        failures: analysis.correlationEvaluation.failures,
+        pageCorrelations: analysis.pageCorrelations,
+        images: analysis.info.imageDetails.map((image) => ({
+          width: image.width,
+          height: image.height,
+          coverage: image.nonWhiteFraction,
+        })),
+      }
+    );
+    record.evidence.studentTrf = {
+      filename: path.basename(trfPdf),
+      pageCorrelations: analysis.pageCorrelations,
+      fieldCorrelations: analysis.fieldCorrelations,
+      extractableTextLength: analysis.info.text.length,
+      imageDetails: analysis.info.imageDetails,
+    };
   }
 }
 
@@ -1246,6 +1853,11 @@ async function a2(record) {
 
 const {
   analyzePdfFile,
+  analyzePdfFileWithRasters,
+  decodePng,
+  rasterToLumaGrid,
+  lumaGridCorrelation,
+  evaluateRasterCorrespondence,
   evaluatePdfExpectations,
   evaluateBusinessInvariants,
   validateIdempotencyEvidence,
@@ -2626,10 +3238,27 @@ async function trfb(record) {
     { settle: 3000 }
   );
   await waitFor(
-    `document.body && /Score Overview/i.test(document.body.innerText || "") && document.querySelectorAll("canvas").length >= 1`,
+    `(function(){
+       const t=document.body?document.body.innerText:"";
+       if(!(t.includes("P2H Synthetic Centre") && t.includes("P2H-SCHEME"))) return false;
+       const c=document.querySelector("canvas");
+       if(!c) return false;
+       const key=Object.keys(c).find((k)=>k.startsWith("__reactFiber$"));
+       let f=key?c[key]:null; let depth=0;
+       while(f && depth<50){
+         const p=f.memoizedProps;
+         if(p && p.data && Array.isArray(p.data.datasets) && p.data.datasets[0] && Array.isArray(p.data.datasets[0].data)){
+           const d=p.data.datasets[0].data;
+           if(d.length>=5 && d.some((v)=>Number(v)>0)) return true;
+         }
+         f=f.return; depth++;
+       }
+       return false;
+     })()`,
     30000,
-    "TRF Bar chart canvas"
+    "TRF Bar chart canvas loaded with synthetic data"
   );
+  await delay(400);
   const chartInfo = await evaluate(
     `(function(){
        const canvases=[...document.querySelectorAll("canvas")];
@@ -2674,10 +3303,14 @@ async function trfb(record) {
   // verify that exact applicable runtime path rather than inventing a chart.
   await authAs(tokens.eligible);
   const dashErrorsBefore = runtime.pageErrors.length;
-  await navigate(`${FE}/dashboard/trf`, { settle: 2500 });
-  await waitText("Download PDF", 30000);
+  await navigate(`${FE}/dashboard/trf?scheduleId=${schedules.s1._id}`, { settle: 1500 });
+  await waitFor(
+    `(function(){const b=[...document.querySelectorAll("button")].find(x=>/Download PDF/i.test(x.innerText||""));return document.querySelectorAll("[data-trf-page]").length===2 && b && !b.disabled;})()`,
+    30000,
+    "student TRF ready"
+  );
   const dashState = await evaluate(
-    `({canvases:document.querySelectorAll("canvas").length, wrappers:document.querySelectorAll(".recharts-wrapper").length, downloadButton:[...document.querySelectorAll("button")].some(b=>/Download PDF/i.test(b.innerText||"")), body:(document.body?document.body.innerText:"").slice(0,220)})`
+    `({canvases:document.querySelectorAll("canvas").length, wrappers:document.querySelectorAll(".recharts-wrapper").length, downloadButton:[...document.querySelectorAll("button")].some(b=>/Download PDF/i.test(b.innerText||"") && !b.disabled), body:(document.body?document.body.innerText:"").slice(0,220)})`
   );
   check(record, "TRFB /dashboard/trf applies its PDF-only (no active Bar chart) runtime path", dashState.canvases === 0 && dashState.wrappers === 0 && dashState.downloadButton && runtime.pageErrors.length === dashErrorsBefore, dashState);
   record.evidence.trfb = {
@@ -2712,6 +3345,11 @@ async function runPdfSurface(record, options) {
     filenameFragment,
     visibleExpected = [],
     visibleForbidden = [],
+    verifyRasterPages = false,
+    rasterSelectors = ['[data-trf-page="1"]', '[data-trf-page="2"]'],
+    rasterCss = TRF_PRINT_REFERENCE_CSS,
+    rasterRequiredFields = [],
+    rasterFieldMinSame = 0.4,
   } = options;
   const dir = path.join(DOWNLOAD_DIR, id);
   fs.rmSync(dir, { recursive: true, force: true });
@@ -2744,6 +3382,10 @@ async function runPdfSurface(record, options) {
     visible.forbidden.every((entry) => !entry.present),
     visible.forbidden.filter((entry) => entry.present)
   );
+  let rasterReference = null;
+  if (verifyRasterPages) {
+    rasterReference = await captureTrfReference(rasterSelectors, { cssText: rasterCss });
+  }
   const before = new Set(fs.readdirSync(dir));
   await clickText(buttonText, "button");
   const file = await waitDownload(dir, before);
@@ -2774,6 +3416,41 @@ async function runPdfSurface(record, options) {
         }
       : evaluation.failures
   );
+  if (verifyRasterPages) {
+    const analysis = analyzeTrfRasterPdf(file, rasterReference);
+    check(
+      record,
+      `${label}: raster pages correspond to the rendered verified DOM pages`,
+      analysis.correlationEvaluation.ok && analysis.actualPages.length >= (minPages || 2),
+      {
+        failures: analysis.correlationEvaluation.failures,
+        pageCorrelations: analysis.pageCorrelations,
+        images: analysis.info.imageDetails.map((image) => ({
+          width: image.width,
+          height: image.height,
+          coverage: image.nonWhiteFraction,
+        })),
+      }
+    );
+    record.evidence[`${id}Raster`] = {
+      pageCorrelations: analysis.pageCorrelations,
+      fieldCorrelations: analysis.fieldCorrelations,
+      extractableTextLength: analysis.info.text.length,
+    };
+    if (rasterRequiredFields.length > 0) {
+      const fieldAssessment = assessFieldCorrespondence(
+        analysis.fieldCorrelations,
+        rasterRequiredFields,
+        { minSame: rasterFieldMinSame, meanMargin: null }
+      );
+      check(
+        record,
+        `${label}: raster data fields correspond to the rendered verified DOM`,
+        fieldAssessment.ok,
+        { failures: fieldAssessment.failures, fields: analysis.fieldCorrelations }
+      );
+    }
+  }
   if (filenameFragment) {
     check(
       record,
@@ -2975,7 +3652,1221 @@ async function pdf8(record) {
     minNonWhiteFraction: 0.05,
     minEveryImageNonWhiteFraction: 0.05,
     filenameFragment: "IELTS_TRF_P2H.pdf",
+    verifyRasterPages: true,
+    rasterCss: FINAL_TRF_PRINT_REFERENCE_CSS,
+    rasterFieldMinSame: 0.3,
+    rasterRequiredFields: [
+      "Family Name",
+      "First Name",
+      "Centre Name",
+      "Test Date",
+      "Date of Birth",
+      "Scheme Code",
+      "Listening",
+      "Reading",
+      "Writing",
+      "Speaking",
+      "Overall Band Score",
+      "Result Publishing Date",
+    ],
   });
+}
+
+/* ------------------------------------------------------------------ */
+/* Student TRF retrieval, ownership, race and PDF verification (TRFS)   */
+/* ------------------------------------------------------------------ */
+
+function assessFieldCorrespondence(
+  fieldCorrelations,
+  requiredFields,
+  { minSame = 0.4, minMargin = 0.04, meanMargin = null, marginExempt = [] } = {}
+) {
+  const failures = [];
+  const margins = [];
+  const exempt = new Set(marginExempt);
+  for (const name of requiredFields) {
+    const entry = fieldCorrelations && fieldCorrelations[name];
+    if (!entry) {
+      failures.push(`${name}: missing`);
+      continue;
+    }
+    if (
+      typeof entry.same !== "number" ||
+      !Number.isFinite(entry.same) ||
+      entry.same < minSame
+    ) {
+      failures.push(`${name}: same correlation ${entry.same} < ${minSame}`);
+    }
+    if (entry.wrongText !== null && entry.wrongText !== undefined && entry.wrongText !== entry.text) {
+      if (typeof entry.wrong !== "number" || !Number.isFinite(entry.wrong)) {
+        failures.push(`${name}: wrong-schedule correlation unavailable`);
+      } else {
+        const margin = entry.same - entry.wrong;
+        margins.push(margin);
+        if (!exempt.has(name) && !(margin >= minMargin)) {
+          failures.push(
+            `${name}: margin ${margin.toFixed(4)} < ${minMargin} (same ${entry.same}, wrong ${entry.wrong})`
+          );
+        }
+      }
+    }
+  }
+  const averageMargin = margins.length
+    ? margins.reduce((sum, value) => sum + value, 0) / margins.length
+    : null;
+  if (meanMargin !== null && margins.length > 0 && averageMargin < meanMargin) {
+    failures.push(`mean wrong-schedule margin ${averageMargin.toFixed(4)} < ${meanMargin}`);
+  }
+  return { ok: failures.length === 0, failures, averageMargin };
+}
+
+async function trfDomSnapshot() {
+  return evaluate(`(function(){
+    const raw = document.body ? document.body.innerText : "";
+    const norm = raw.replace(/[\\u2010-\\u2015]/g, "-");
+    const page = document.querySelector('[data-trf-page="1"]');
+    const field = (label) => {
+      if (!page) return null;
+      const wanted = label.toLowerCase().replace(/\\s+/g, " ");
+      const nodes = [...page.querySelectorAll("label, span")];
+      const el = nodes.find((node) => node.textContent.replace(/\\s+/g, " ").trim().toLowerCase() === wanted);
+      if (!el) return null;
+      let box = el.nextElementSibling;
+      if (!box && el.parentElement) box = el.parentElement.querySelector("div");
+      if (!box) return null;
+      return (box.textContent || "").replace(/[\\u2010\\u2011]/g, "-").replace(/\\s+/g, " ").trim();
+    };
+    const textareaValue = (name) => {
+      const el = document.querySelector('[name="' + name + '"]');
+      return el ? String(el.value || "").replace(/\\s+/g, " ").trim() : null;
+    };
+    const stateEl = document.querySelector("[data-trf-state]");
+    const button = [...document.querySelectorAll("button")].find((b) => /Download PDF/i.test(b.innerText || ""));
+    const select = document.querySelector("#trf-schedule");
+    return {
+      text: raw.slice(0, 600),
+      norm,
+      state: stateEl ? stateEl.getAttribute("data-trf-state") : null,
+      stateText: stateEl ? (stateEl.innerText || "").replace(/\\s+/g, " ").trim() : null,
+      downloadButton: Boolean(button),
+      downloadEnabled: Boolean(button && !button.disabled),
+      selector: Boolean(select),
+      selectorValue: select ? select.value : null,
+      selectorOptions: select ? [...select.options].map((o) => o.value) : [],
+      pages: document.querySelectorAll("[data-trf-page]").length,
+      firstName: field("First Name"),
+      lastName: field("Family Name"),
+      centre: field("Centre Name"),
+      scheme: field("Scheme Code"),
+      testDate: field("Test Date"),
+      resultDate: field("Result Publishing Date"),
+      dateOfBirth: field("Date of Birth"),
+      listening: field("Listening"),
+      reading: field("Reading"),
+      writing: field("Writing"),
+      speaking: field("Speaking"),
+      overall: field("Overall Band Score"),
+      listeningFeedback: textareaValue("listeningFeedback"),
+      readingFeedback: textareaValue("readingFeedback"),
+      writingTask1Feedback: textareaValue("writingTask1Feedback"),
+      writingTask2Feedback: textareaValue("writingTask2Feedback"),
+      speakingNotes: textareaValue("feedback.speakingNotes"),
+      placeholder: /YYYY-MM-DD/.test(norm),
+    };
+  })()`);
+}
+
+async function trfs(record) {
+  await clearRules();
+  const errorsBefore = runtime.pageErrors.length;
+  const directGet = async (apiPath, token) => {
+    const response = await fetch(`${API}${apiPath}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    let body = null;
+    try {
+      body = await response.json();
+    } catch {
+      body = null;
+    }
+    return { status: response.status, body, text: body ? JSON.stringify(body) : "" };
+  };
+  const pathDepth = (value) => String(value).split("/").filter(Boolean).length;
+  const getRows = (rows) => rows.filter((row) => row.method === "GET");
+  const trfEndpointRows = (rows) =>
+    getRows(rows).filter(
+      (row) =>
+        row.path.startsWith("/api/v1/admin/feedback-status/") ||
+        row.path.startsWith("/api/v1/admin/get-admin-section/")
+    );
+  const trfOk = (status) => status === 200 || status === 304;
+
+  /* 1. Backend authorization boundary (real Express app through proxy). */
+  const ownFeedback = await directGet(
+    `/api/v1/admin/feedback-status/${ids.users.eligible}/${schedules.s1._id}`,
+    tokens.eligible
+  );
+  const ownAdmin = await directGet(
+    `/api/v1/admin/get-admin-section/${ids.users.eligible}/${schedules.s1._id}`,
+    tokens.eligible
+  );
+  check(
+    record,
+    "TRFS backend owner contract returns own schedule-scoped TRF data",
+    ownFeedback.status === 200 &&
+      ownFeedback.body?.success === true &&
+      ownFeedback.body?.status?.listeningMarks === "7" &&
+      ownFeedback.body?.status?.speakingMarks === "7" &&
+      ownAdmin.status === 200 &&
+      ownAdmin.body?.overallScore === "7.0" &&
+      ownAdmin.body?.schemeCode === "P2H-SCHEME",
+    { feedback: ownFeedback.status, admin: ownAdmin.status }
+  );
+
+  const otherMarkers = [
+    "P2H Other Student",
+    "P2H-SCHEME-OTHER",
+    "Synthetic P2H Other",
+    "other.p2h@example.test",
+  ];
+  const crossFeedback = await directGet(
+    `/api/v1/admin/feedback-status/${ids.users.other}/${schedules.s2._id}`,
+    tokens.eligible
+  );
+  const crossAdmin = await directGet(
+    `/api/v1/admin/get-admin-section/${ids.users.other}/${schedules.s2._id}`,
+    tokens.eligible
+  );
+  const crossBookings = await directGet(`/api/v1/user/bookings/${ids.users.other}`, tokens.eligible);
+  check(
+    record,
+    "TRFS backend rejects cross-student TRF and booking reads (403, no data leak)",
+    crossFeedback.status === 403 &&
+      crossAdmin.status === 403 &&
+      crossBookings.status === 403 &&
+      otherMarkers.every(
+        (marker) =>
+          !crossFeedback.text.includes(marker) &&
+          !crossAdmin.text.includes(marker) &&
+          !crossBookings.text.includes(marker)
+      ),
+    { feedback: crossFeedback.status, admin: crossAdmin.status, bookings: crossBookings.status }
+  );
+
+  const noTokenFeedback = await directGet(
+    `/api/v1/admin/feedback-status/${ids.users.eligible}/${schedules.s1._id}`
+  );
+  const badTokenAdmin = await directGet(
+    `/api/v1/admin/get-admin-section/${ids.users.eligible}/${schedules.s1._id}`,
+    "invalid.token.value"
+  );
+  check(
+    record,
+    "TRFS backend enforces authentication for missing and invalid tokens",
+    noTokenFeedback.status === 401 && badTokenAdmin.status === 401,
+    { missing: noTokenFeedback.status, invalid: badTokenAdmin.status }
+  );
+
+  const staffCross = await directGet(
+    `/api/v1/admin/feedback-status/${ids.users.other}/${schedules.s2._id}`,
+    tokens.admin
+  );
+  check(
+    record,
+    "TRFS staff owner-or-staff read contract is preserved",
+    staffCross.status === 200 &&
+      staffCross.body?.success === true &&
+      staffCross.body?.status?.listeningMarks === "5.5",
+    staffCross.status
+  );
+
+  /* 2. Student A loads own s1 result through two-parameter endpoints. */
+  await authAs(tokens.eligible);
+  const seq1 = await ledgerSeq();
+  await navigate(`${FE}/dashboard/trf?scheduleId=${schedules.s1._id}`, { settle: 1800 });
+  const dom1Initial = await trfDomSnapshot();
+  const rows1 = await ledgerSince(seq1);
+  const apiRows1 = getRows(rows1).filter((row) => row.path.startsWith("/api/v1/"));
+  const feedbackRows1 = apiRows1.filter((row) => row.path.startsWith("/api/v1/admin/feedback-status/"));
+  const adminRows1 = apiRows1.filter((row) => row.path.startsWith("/api/v1/admin/get-admin-section/"));
+  check(
+    record,
+    "TRFS student TRF requests the two-parameter owner endpoints for the selected schedule",
+    feedbackRows1.length === 1 &&
+      feedbackRows1[0].path === `/api/v1/admin/feedback-status/${ids.users.eligible}/${schedules.s1._id}` &&
+      trfOk(feedbackRows1[0].status) &&
+      adminRows1.length === 1 &&
+      adminRows1[0].path === `/api/v1/admin/get-admin-section/${ids.users.eligible}/${schedules.s1._id}` &&
+      trfOk(adminRows1[0].status),
+    {
+      feedback: feedbackRows1.map((row) => `${row.method} ${row.path} ${row.status}`),
+      admin: adminRows1.map((row) => `${row.method} ${row.path} ${row.status}`),
+    }
+  );
+  const malformedRows = trfEndpointRows(apiRows1).filter((row) => pathDepth(row.path) !== 6);
+  const failedApiRows = apiRows1.filter((row) => row.status >= 400);
+  check(
+    record,
+    "TRFS no malformed one-parameter request or 404/4xx API call is issued",
+    malformedRows.length === 0 && failedApiRows.length === 0,
+    {
+      malformed: malformedRows.map((row) => `${row.path} ${row.status}`),
+      failed: failedApiRows.map((row) => `${row.path} ${row.status}`),
+    }
+  );
+  const bookingsReq1 = apiRows1.filter((row) => row.path === `/api/v1/user/bookings/${ids.users.eligible}`);
+  const userStatusReq1 = apiRows1.filter((row) => row.path === `/api/v1/user/status/${ids.users.eligible}`);
+  await delay(700);
+  const rows1Later = await ledgerSince(seq1);
+  const trfRows1Later = trfEndpointRows(rows1Later);
+  check(
+    record,
+    "TRFS no repeated result-fetch loop: one bookings/status load and one schedule fetch",
+    bookingsReq1.length === 1 &&
+      trfOk(bookingsReq1[0].status) &&
+      userStatusReq1.length === 1 &&
+      trfOk(userStatusReq1[0].status) &&
+      feedbackRows1.length === 1 &&
+      adminRows1.length === 1 &&
+      trfRows1Later.length === 2,
+    {
+      bookings: bookingsReq1.length,
+      userStatus: userStatusReq1.length,
+      trfRequests: trfRows1Later.length,
+      paths: trfRows1Later.map((row) => row.path),
+    }
+  );
+
+  let ready1 = true;
+  try {
+    await waitFor(
+      `(function(){
+         const s=document.querySelector("#trf-schedule");
+         const b=[...document.querySelectorAll("button")].find(x=>/Download PDF/i.test(x.innerText||""));
+         const t=document.body?document.body.innerText:"";
+         return s && s.value===${JSON.stringify(schedules.s1._id)} && t.includes("P2H Synthetic Centre") && t.includes("P2H-SCHEME") && b && !b.disabled && document.querySelectorAll("[data-trf-page]").length===2;
+       })()`,
+      15000,
+      "student TRF s1 ready"
+    );
+  } catch (error) {
+    ready1 = false;
+    record.evidence.readyS1Error = error.message;
+  }
+  const dom1 = await trfDomSnapshot();
+  check(
+    record,
+    "TRFS s1 student TRF renders the verified synthetic candidate and scores",
+    ready1 &&
+      dom1.selectorValue === schedules.s1._id &&
+      dom1.firstName === "P2H" &&
+      dom1.lastName === "Eligible Student" &&
+      dom1.centre === "P2H Synthetic Centre" &&
+      dom1.scheme === "P2H-SCHEME" &&
+      dom1.dateOfBirth === "2001-05-15" &&
+      dom1.testDate === bookings.b1.bookingDate &&
+      dom1.resultDate === new Date(fixture.referenceMs + 1000).toISOString().slice(0, 10) &&
+      dom1.listening === "7" &&
+      dom1.reading === "7.5" &&
+      dom1.writing === "6.5" &&
+      dom1.speaking === "7" &&
+      dom1.overall === "7.0" &&
+      dom1.downloadEnabled &&
+      dom1.pages === 2 &&
+      !dom1.placeholder &&
+      !dom1.norm.includes("P2H S2") &&
+      !/P2H (Home|Ineligible|Stale|Other|Unregistered) Student/.test(dom1.norm),
+    {
+      ready1,
+      selectorValue: dom1.selectorValue,
+      firstName: dom1.firstName,
+      lastName: dom1.lastName,
+      centre: dom1.centre,
+      scheme: dom1.scheme,
+      dateOfBirth: dom1.dateOfBirth,
+      testDate: dom1.testDate,
+      resultDate: dom1.resultDate,
+      scores: [dom1.listening, dom1.reading, dom1.writing, dom1.speaking, dom1.overall],
+      placeholder: dom1.placeholder,
+      pages: dom1.pages,
+    }
+  );
+  check(
+    record,
+    "TRFS s1 student TRF shows the available module feedback without unrelated data",
+    ready1 &&
+      dom1.listeningFeedback === "Synthetic P2H listening feedback." &&
+      dom1.readingFeedback === "Synthetic P2H reading feedback." &&
+      dom1.writingTask1Feedback.includes("Synthetic P2H Task 1 note.") &&
+      dom1.writingTask2Feedback.includes("Synthetic P2H Task 2 note.") &&
+      dom1.speakingNotes === "Synthetic P2H speaking feedback." &&
+      dom1.norm.includes("Synthetic P2H Admin Comment"),
+    {
+      listeningFeedback: dom1.listeningFeedback,
+      readingFeedback: dom1.readingFeedback,
+      writingTask1Feedback: dom1.writingTask1Feedback,
+      speakingNotes: dom1.speakingNotes,
+    }
+  );
+
+  if (!ready1) {
+    // Pre-correction red-baseline evidence: capture what the defective page
+    // actually exported without hiding failures behind an exception.
+    if (dom1Initial.downloadButton) {
+      const redPdf = await downloadPdfViaButton("trfs-red-baseline");
+      record.evidence.redBaseline = {
+        endpointRows: trfEndpointRows(apiRows1).map((row) => `${row.method} ${row.path} ${row.status}`),
+        placeholder: dom1Initial.placeholder,
+        candidateRendered: /P2H\s+Eligible Student/.test(dom1Initial.norm),
+        pdfFilename: redPdf ? path.basename(redPdf) : null,
+        pdfBytes: redPdf && fs.existsSync(redPdf) ? fs.statSync(redPdf).size : null,
+      };
+    }
+    record.evidence.trfs = {
+      verdict: "pre-correction baseline: student TRF did not load schedule data",
+      backend: {
+        ownFeedback: ownFeedback.status,
+        crossFeedback: crossFeedback.status,
+        noToken: noTokenFeedback.status,
+      },
+    };
+    return;
+  }
+
+  /* 3. Capture rendered DOM reference and download s1 PDF. */
+  const refS1 = await captureTrfReference();
+  await delay(250);
+  const pdfS1 = await downloadPdfViaButton("trfs-s1");
+  check(
+    record,
+    "TRFS s1 student PDF downloads with the verified candidate filename",
+    Boolean(pdfS1) && path.basename(pdfS1).toLowerCase() === "ielts_trf_p2h.pdf",
+    pdfS1 ? path.basename(pdfS1) : null
+  );
+
+  /* 4. Switch the selected schedule to the student's own s2 result. */
+  const seq2 = await ledgerSeq();
+  const switched = await setInput("#trf-schedule", schedules.s2._id, 0);
+  let ready2 = true;
+  try {
+    await waitFor(
+      `(function(){
+         const s=document.querySelector("#trf-schedule");
+         const b=[...document.querySelectorAll("button")].find(x=>/Download PDF/i.test(x.innerText||""));
+         const t=document.body?document.body.innerText:"";
+         return s && s.value===${JSON.stringify(schedules.s2._id)} && t.includes("P2H Synthetic Centre S2") && t.includes("P2H-SCHEME-S2") && b && !b.disabled && document.querySelectorAll("[data-trf-page]").length===2;
+       })()`,
+      30000,
+      "student TRF s2 ready"
+    );
+  } catch (error) {
+    ready2 = false;
+    record.evidence.readyS2Error = error.message;
+  }
+  const dom2 = await trfDomSnapshot();
+  const rows2 = await ledgerSince(seq2);
+  const apiRows2 = getRows(rows2).filter((row) => row.path.startsWith("/api/v1/"));
+  const feedbackRows2 = apiRows2.filter((row) => row.path.startsWith("/api/v1/admin/feedback-status/"));
+  const adminRows2 = apiRows2.filter((row) => row.path.startsWith("/api/v1/admin/get-admin-section/"));
+  check(
+    record,
+    "TRFS changing the selected schedule requests only the new schedule-specific endpoints",
+    switched &&
+      ready2 &&
+      feedbackRows2.length === 1 &&
+      feedbackRows2[0].path === `/api/v1/admin/feedback-status/${ids.users.eligible}/${schedules.s2._id}` &&
+      trfOk(feedbackRows2[0].status) &&
+      adminRows2.length === 1 &&
+      adminRows2[0].path === `/api/v1/admin/get-admin-section/${ids.users.eligible}/${schedules.s2._id}` &&
+      trfOk(adminRows2[0].status) &&
+      !trfEndpointRows(apiRows2).some((row) => row.path.includes(`/${schedules.s1._id}`)),
+    {
+      switched,
+      ready2,
+      feedback: feedbackRows2.map((row) => `${row.method} ${row.path} ${row.status}`),
+      admin: adminRows2.map((row) => `${row.method} ${row.path} ${row.status}`),
+    }
+  );
+  check(
+    record,
+    "TRFS s2 selection updates all displayed values to the separate schedule result",
+    ready2 &&
+      dom2.selectorValue === schedules.s2._id &&
+      dom2.firstName === "P2H" &&
+      dom2.lastName === "Eligible Student" &&
+      dom2.centre === "P2H Synthetic Centre S2" &&
+      dom2.scheme === "P2H-SCHEME-S2" &&
+      dom2.testDate === bookings.b8.bookingDate &&
+      dom2.listening === "6" &&
+      dom2.reading === "6.5" &&
+      dom2.writing === "5.5" &&
+      dom2.speaking === "5.5" &&
+      dom2.overall === "6.0" &&
+      dom2.listeningFeedback === "Synthetic P2H S2 listening feedback." &&
+      dom2.speakingNotes === "Synthetic P2H S2 speaking feedback." &&
+      dom2.norm.includes("Synthetic P2H S2 Admin Comment") &&
+      !dom2.norm.includes("Synthetic P2H Admin Comment") &&
+      !dom2.norm.includes("Synthetic P2H listening feedback.") &&
+      dom2.downloadEnabled &&
+      dom2.pages === 2,
+    {
+      centre: dom2.centre,
+      scheme: dom2.scheme,
+      testDate: dom2.testDate,
+      scores: [dom2.listening, dom2.reading, dom2.writing, dom2.speaking, dom2.overall],
+      listeningFeedback: dom2.listeningFeedback,
+      speakingNotes: dom2.speakingNotes,
+    }
+  );
+
+  const refS2 = await captureTrfReference();
+  await delay(250);
+  const pdfS2 = await downloadPdfViaButton("trfs-s2");
+  check(
+    record,
+    "TRFS s2 student PDF downloads with the verified candidate filename",
+    Boolean(pdfS2) && path.basename(pdfS2).toLowerCase() === "ielts_trf_p2h.pdf",
+    pdfS2 ? path.basename(pdfS2) : null
+  );
+
+  /* 5. Student PDF semantic and rendered correspondence for both schedules. */
+  const requiredFields = [
+    "First Name",
+    "Family Name",
+    "Centre Name",
+    "Scheme Code",
+    "Date of Birth",
+    "Test Date",
+    "Result Publishing Date",
+    "Listening",
+    "Reading",
+    "Writing",
+    "Speaking",
+    "Overall Band Score",
+    "listeningFeedback",
+    "readingFeedback",
+    "writingTask1Feedback",
+    "writingTask2Feedback",
+    "feedback.speakingNotes",
+  ];
+  const fieldMinimum = {
+    minSame: 0.4,
+    minMargin: 0.03,
+    meanMargin: 0.1,
+    marginExempt: ["Test Date"],
+  };
+  const analysisS1 = pdfS1 ? analyzeTrfRasterPdf(pdfS1, refS1, refS2) : null;
+  const analysisS2 = pdfS2 ? analyzeTrfRasterPdf(pdfS2, refS2, refS1) : null;
+  check(
+    record,
+    "TRFS s1 student PDF has valid two-page raster structure and no text-layer claim",
+    Boolean(analysisS1) &&
+      analysisS1.info.magic &&
+      analysisS1.info.eof &&
+      analysisS1.info.pages >= 2 &&
+      analysisS1.actualPages.length >= 2 &&
+      analysisS1.info.bytes > 1000,
+    analysisS1
+      ? {
+          bytes: analysisS1.info.bytes,
+          pages: analysisS1.info.pages,
+          images: analysisS1.actualPages.length,
+          imageDetails: analysisS1.info.imageDetails,
+          extractableTextLength: analysisS1.info.text.length,
+        }
+      : null
+  );
+  check(
+    record,
+    "TRFS s2 student PDF has valid two-page raster structure and differs from s1",
+    Boolean(analysisS2) &&
+      analysisS2.info.magic &&
+      analysisS2.info.eof &&
+      analysisS2.info.pages >= 2 &&
+      analysisS2.actualPages.length >= 2 &&
+      analysisS2.info.bytes > 1000 &&
+      Boolean(analysisS1) &&
+      analysisS2.actualPages.every(
+        (page, index) =>
+          !analysisS1.actualPages[index] ||
+          rasterSignature(page) !== rasterSignature(analysisS1.actualPages[index])
+      ),
+    analysisS2
+      ? {
+          bytes: analysisS2.info.bytes,
+          pages: analysisS2.info.pages,
+          signatures: analysisS2.actualPages.map(rasterSignature),
+          s1Signatures: analysisS1 ? analysisS1.actualPages.map(rasterSignature) : null,
+          extractableTextLength: analysisS2.info.text.length,
+        }
+      : null
+  );
+  check(
+    record,
+    "TRFS s1 PDF pages correlate with the rendered s1 DOM",
+    Boolean(analysisS1) &&
+      analysisS1.correlationEvaluation.ok &&
+      analysisS1.pageCorrelations.length >= 2 &&
+      analysisS1.pageCorrelations.every(
+        (entry) =>
+          typeof entry.expected === "number" &&
+          Number.isFinite(entry.expected) &&
+          entry.expected >= 0.55
+      ),
+    analysisS1
+      ? {
+          failures: analysisS1.correlationEvaluation.failures,
+          pageCorrelations: analysisS1.pageCorrelations,
+          imageDetails: analysisS1.info.imageDetails,
+        }
+      : null
+  );
+  check(
+    record,
+    "TRFS s2 PDF pages correlate with the rendered s2 DOM",
+    Boolean(analysisS2) &&
+      analysisS2.correlationEvaluation.ok &&
+      analysisS2.pageCorrelations.length >= 2 &&
+      analysisS2.pageCorrelations.every(
+        (entry) =>
+          typeof entry.expected === "number" &&
+          Number.isFinite(entry.expected) &&
+          entry.expected >= 0.55
+      ),
+    analysisS2
+      ? {
+          failures: analysisS2.correlationEvaluation.failures,
+          pageCorrelations: analysisS2.pageCorrelations,
+          imageDetails: analysisS2.info.imageDetails,
+        }
+      : null
+  );
+  const s1Fields = analysisS1
+    ? assessFieldCorrespondence(analysisS1.fieldCorrelations, requiredFields, fieldMinimum)
+    : { ok: false, failures: ["no s1 PDF analysis"] };
+  const s2Fields = analysisS2
+    ? assessFieldCorrespondence(analysisS2.fieldCorrelations, requiredFields, fieldMinimum)
+    : { ok: false, failures: ["no s2 PDF analysis"] };
+  check(
+    record,
+    "TRFS s1 PDF data-field crops map to s1 DOM values and reject s2 values",
+    s1Fields.ok,
+    {
+      failures: s1Fields.failures,
+      averageMargin: s1Fields.averageMargin,
+      fields: analysisS1 && analysisS1.fieldCorrelations,
+    }
+  );
+  check(
+    record,
+    "TRFS s2 PDF data-field crops map to s2 DOM values and reject s1 values",
+    s2Fields.ok,
+    {
+      failures: s2Fields.failures,
+      averageMargin: s2Fields.averageMargin,
+      fields: analysisS2 && analysisS2.fieldCorrelations,
+    }
+  );
+
+  /* 6. Query userId tampers are ignored in favour of the session identity. */
+  const seqTamper = await ledgerSeq();
+  await navigate(
+    `${FE}/dashboard/trf?userId=${ids.users.other}&scheduleId=${schedules.s2._id}`,
+    { settle: 1500 }
+  );
+  let readyTamper = true;
+  try {
+    await waitFor(
+      `(function(){
+         const b=[...document.querySelectorAll("button")].find(x=>/Download PDF/i.test(x.innerText||""));
+         const t=document.body?document.body.innerText:"";
+         return t.includes("P2H Synthetic Centre S2") && t.includes("P2H-SCHEME-S2") && b && !b.disabled && document.querySelectorAll("[data-trf-page]").length===2;
+       })()`,
+      20000,
+      "tampered userId ignored"
+    );
+  } catch (error) {
+    readyTamper = false;
+    record.evidence.userIdTamperError = error.message;
+  }
+  const domTamper = await trfDomSnapshot();
+  const rowsTamper = await ledgerSince(seqTamper);
+  const tamperTrfRows = trfEndpointRows(rowsTamper);
+  check(
+    record,
+    "TRFS query userId cannot override the authenticated student identity",
+    readyTamper &&
+      tamperTrfRows.length === 2 &&
+      tamperTrfRows.every(
+        (row) =>
+          row.path.includes(`/${ids.users.eligible}/${schedules.s2._id}`) &&
+          !row.path.includes(ids.users.other) &&
+          trfOk(row.status)
+      ) &&
+      domTamper.centre === "P2H Synthetic Centre S2" &&
+      domTamper.overall === "6.0" &&
+      !domTamper.norm.includes("P2H Other Student") &&
+      !domTamper.norm.includes("P2H-SCHEME-OTHER") &&
+      !domTamper.norm.includes("Synthetic P2H Other"),
+    {
+      readyTamper,
+      paths: tamperTrfRows.map((row) => `${row.path} ${row.status}`),
+      centre: domTamper.centre,
+      forbiddenPresent: /P2H Other Student|P2H-SCHEME-OTHER|Synthetic P2H Other/.test(domTamper.norm),
+    }
+  );
+
+  /* 7. Unauthorized or invalid schedule selection is rejected safely. */
+  const seqForeign = await ledgerSeq();
+  await navigate(`${FE}/dashboard/trf?scheduleId=${schedules.s5._id}`, { settle: 1200 });
+  let foreignRejected = true;
+  try {
+    await waitFor(
+      `(function(){const el=document.querySelector('[data-trf-state="invalid-selection"]'); return Boolean(el && /not available for your account/i.test(el.innerText||""));})()`,
+      15000,
+      "foreign schedule rejected"
+    );
+  } catch (error) {
+    foreignRejected = false;
+    record.evidence.foreignScheduleError = error.message;
+  }
+  const domForeign = await trfDomSnapshot();
+  const rowsForeign = await ledgerSince(seqForeign);
+  check(
+    record,
+    "TRFS schedule owned by another student is rejected without fetching TRF data",
+    foreignRejected &&
+      !domForeign.downloadButton &&
+      domForeign.pages === 0 &&
+      !trfEndpointRows(rowsForeign).some((row) => row.path.includes(schedules.s5._id)) &&
+      !domForeign.norm.includes("P2H Ineligible Student"),
+    {
+      foreignRejected,
+      state: domForeign.state,
+      stateText: domForeign.stateText,
+      paths: trfEndpointRows(rowsForeign).map((row) => `${row.path} ${row.status}`),
+    }
+  );
+  const seqInvalid = await ledgerSeq();
+  await navigate(`${FE}/dashboard/trf?scheduleId=not-a-valid-schedule`, { settle: 1200 });
+  let invalidRejected = true;
+  try {
+    await waitFor(
+      `(function(){const el=document.querySelector('[data-trf-state="invalid-selection"]'); return Boolean(el && /not available for your account/i.test(el.innerText||""));})()`,
+      15000,
+      "invalid schedule rejected"
+    );
+  } catch (error) {
+    invalidRejected = false;
+    record.evidence.invalidScheduleError = error.message;
+  }
+  const domInvalid = await trfDomSnapshot();
+  const rowsInvalid = await ledgerSince(seqInvalid);
+  check(
+    record,
+    "TRFS malformed schedule selection fails in a controlled way without TRF requests",
+    invalidRejected &&
+      !domInvalid.downloadButton &&
+      domInvalid.pages === 0 &&
+      trfEndpointRows(rowsInvalid).length === 0,
+    {
+      invalidRejected,
+      state: domInvalid.state,
+      paths: trfEndpointRows(rowsInvalid).map((row) => `${row.path} ${row.status}`),
+    }
+  );
+
+  /* 8. No booking / unpublished results / incomplete result states. */
+  await authAs(tokens.noreg);
+  const seqNoBooking = await ledgerSeq();
+  await navigate(`${FE}/dashboard/trf`, { settle: 1200 });
+  let noBookingShown = true;
+  try {
+    await waitFor(
+      `Boolean(document.querySelector('[data-trf-state="no-eligible-booking"]'))`,
+      15000,
+      "no eligible booking state"
+    );
+  } catch (error) {
+    noBookingShown = false;
+    record.evidence.noBookingError = error.message;
+  }
+  const domNoBooking = await trfDomSnapshot();
+  const rowsNoBooking = await ledgerSince(seqNoBooking);
+  check(
+    record,
+    "TRFS student with no eligible booking sees truthful unavailable state and no export",
+    noBookingShown &&
+      /No eligible mock test bookings were found/i.test(domNoBooking.stateText || "") &&
+      !domNoBooking.downloadButton &&
+      domNoBooking.pages === 0 &&
+      trfEndpointRows(rowsNoBooking).length === 0,
+    {
+      noBookingShown,
+      state: domNoBooking.state,
+      text: domNoBooking.stateText,
+      trfRequests: trfEndpointRows(rowsNoBooking).length,
+    }
+  );
+
+  await authAs(tokens.ineligible);
+  const seqEmpty = await ledgerSeq();
+  await navigate(`${FE}/dashboard/trf?scheduleId=${schedules.s5._id}`, { settle: 1200 });
+  let emptyShown = true;
+  try {
+    await waitFor(
+      `Boolean(document.querySelector('[data-trf-state="trf-empty"]'))`,
+      15000,
+      "results unavailable state"
+    );
+  } catch (error) {
+    emptyShown = false;
+    record.evidence.emptyStateError = error.message;
+  }
+  const domEmpty = await trfDomSnapshot();
+  const rowsEmpty = await ledgerSince(seqEmpty);
+  check(
+    record,
+    "TRFS eligible booking with unpublished results shows truthful state, retry, and no export",
+    emptyShown &&
+      /Results for this mock test are not available yet/i.test(domEmpty.stateText || "") &&
+      !domEmpty.downloadButton &&
+      domEmpty.pages === 0 &&
+      /Retry/.test(domEmpty.stateText || "") &&
+      trfEndpointRows(rowsEmpty).length === 2 &&
+      trfEndpointRows(rowsEmpty).every(
+        (row) =>
+          trfOk(row.status) &&
+          row.path.includes(`/${ids.users.ineligible}/${schedules.s5._id}`)
+      ),
+    {
+      emptyShown,
+      state: domEmpty.state,
+      text: domEmpty.stateText,
+      paths: trfEndpointRows(rowsEmpty).map((row) => `${row.path} ${row.status}`),
+    }
+  );
+
+  await authAs(tokens.stale);
+  await navigate(`${FE}/dashboard/trf?scheduleId=${schedules.s2._id}`, { settle: 1200 });
+  let incompleteShown = true;
+  try {
+    await waitFor(
+      `Boolean(document.querySelector('[data-trf-state="trf-incomplete"]'))`,
+      15000,
+      "incomplete result state"
+    );
+  } catch (error) {
+    incompleteShown = false;
+    record.evidence.incompleteError = error.message;
+  }
+  const domIncomplete = await trfDomSnapshot();
+  check(
+    record,
+    "TRFS incomplete module results are shown truthfully and never offer PDF export",
+    incompleteShown &&
+      domIncomplete.state === "trf-incomplete" &&
+      /Writing/.test(domIncomplete.stateText || "") &&
+      /Speaking/.test(domIncomplete.stateText || "") &&
+      /Overall score/.test(domIncomplete.stateText || "") &&
+      /Download PDF is unavailable until the result is complete/i.test(domIncomplete.stateText || "") &&
+      !domIncomplete.downloadButton &&
+      domIncomplete.pages === 2 &&
+      domIncomplete.lastName === "Stale Student" &&
+      domIncomplete.listening === "6" &&
+      domIncomplete.reading === "6.5" &&
+      domIncomplete.writing === "—" &&
+      domIncomplete.speaking === "—" &&
+      domIncomplete.overall === "—" &&
+      domIncomplete.listeningFeedback === "" &&
+      domIncomplete.readingFeedback === "Synthetic P2H Stale reading feedback." &&
+      !domIncomplete.norm.includes("Synthetic P2H S2") &&
+      !domIncomplete.norm.includes("P2H Eligible Student"),
+    {
+      incompleteShown,
+      stateText: domIncomplete.stateText,
+      scores: [domIncomplete.listening, domIncomplete.reading, domIncomplete.writing, domIncomplete.speaking, domIncomplete.overall],
+      feedback: [domIncomplete.listeningFeedback, domIncomplete.readingFeedback],
+      pages: domIncomplete.pages,
+    }
+  );
+
+  await authAs(tokens.other);
+  await navigate(`${FE}/dashboard/trf?scheduleId=${schedules.s2._id}`, { settle: 1200 });
+  let missingFeedbackShown = true;
+  try {
+    await waitFor(
+      `(function(){const el=document.querySelector('[data-trf-state="trf-notice"]'); return Boolean(el && /feedback is not available/i.test(el.innerText||""));})()`,
+      15000,
+      "missing feedback notice"
+    );
+  } catch (error) {
+    missingFeedbackShown = false;
+    record.evidence.missingFeedbackError = error.message;
+  }
+  const domOther = await trfDomSnapshot();
+  check(
+    record,
+    "TRFS complete marks with missing feedback report availability without fabricating text",
+    missingFeedbackShown &&
+      domOther.lastName === "Other Student" &&
+      domOther.overall === "5.5" &&
+      domOther.downloadEnabled &&
+      /Reading/.test(domOther.stateText || "") &&
+      /Writing/.test(domOther.stateText || "") &&
+      /Speaking/.test(domOther.stateText || "") &&
+      domOther.listeningFeedback === "Synthetic P2H Other listening feedback." &&
+      domOther.readingFeedback === "" &&
+      domOther.writingTask1Feedback === "" &&
+      domOther.speakingNotes === "" &&
+      !domOther.norm.includes("Synthetic P2H Admin Comment") &&
+      !domOther.norm.includes("P2H Eligible Student"),
+    {
+      missingFeedbackShown,
+      stateText: domOther.stateText,
+      lastFeedback: [domOther.readingFeedback, domOther.writingTask1Feedback, domOther.speakingNotes],
+      downloadEnabled: domOther.downloadEnabled,
+    }
+  );
+
+  /* 9. Home booking key, legitimate zero band and derived overall score. */
+  await authAs(tokens.home);
+  const seqHome = await ledgerSeq();
+  await navigate(`${FE}/dashboard/trf`, { settle: 1200 });
+  let homeReady = true;
+  try {
+    await waitFor(
+      `(function(){
+         const s=document.querySelector("#trf-schedule");
+         const b=[...document.querySelectorAll("button")].find(x=>/Download PDF/i.test(x.innerText||""));
+         const t=document.body?document.body.innerText:"";
+         return s && s.value===${JSON.stringify(bookings.b2._id)} && t.includes("P2H Synthetic Home Centre") && b && !b.disabled;
+       })()`,
+      20000,
+      "home TRF ready"
+    );
+  } catch (error) {
+    homeReady = false;
+    record.evidence.homeError = error.message;
+  }
+  const domHome = await trfDomSnapshot();
+  const rowsHome = await ledgerSince(seqHome);
+  const homeTrfRows = trfEndpointRows(rowsHome);
+  check(
+    record,
+    "TRFS single Home booking resolves its booking-id schedule key and a legitimate zero band",
+    homeReady &&
+      domHome.selectorValue === bookings.b2._id &&
+      domHome.lastName === "Home Student" &&
+      domHome.centre === "P2H Synthetic Home Centre" &&
+      domHome.scheme === "P2H-SCHEME-HOME" &&
+      domHome.listening === "0" &&
+      domHome.reading === "6" &&
+      domHome.writing === "6.0" &&
+      domHome.speaking === "6" &&
+      domHome.overall === "4.5" &&
+      domHome.downloadEnabled &&
+      homeTrfRows.length === 2 &&
+      homeTrfRows.every(
+        (row) =>
+          trfOk(row.status) &&
+          row.path.includes(`/${ids.users.home}/${bookings.b2._id}`)
+      ),
+    {
+      homeReady,
+      selectorValue: domHome.selectorValue,
+      expectedKey: bookings.b2._id,
+      scores: [domHome.listening, domHome.reading, domHome.writing, domHome.speaking, domHome.overall],
+      paths: homeTrfRows.map((row) => `${row.path} ${row.status}`),
+    }
+  );
+  if (homeReady) {
+    const refHome = await captureTrfReference();
+    await delay(250);
+    const pdfHome = await downloadPdfViaButton("trfs-home");
+    const analysisHome = pdfHome ? analyzeTrfRasterPdf(pdfHome, refHome) : null;
+    const homeFields = analysisHome
+      ? assessFieldCorrespondence(
+          analysisHome.fieldCorrelations,
+          ["Listening", "Reading", "Writing", "Speaking", "Overall Band Score", "Centre Name", "Scheme Code"],
+          fieldMinimum
+        )
+      : { ok: false, failures: ["home PDF not analyzed"] };
+    check(
+      record,
+      "TRFS Home PDF retains the zero band and derived overall for the rendered page",
+      Boolean(analysisHome) &&
+        analysisHome.correlationEvaluation.ok &&
+        homeFields.ok &&
+        analysisHome.fieldCorrelations.Listening?.text === "0" &&
+        analysisHome.fieldCorrelations["Overall Band Score"]?.text === "4.5",
+      analysisHome
+        ? {
+            pageCorrelations: analysisHome.pageCorrelations,
+            failures: homeFields.failures,
+            fields: {
+              listening: analysisHome.fieldCorrelations.Listening,
+              overall: analysisHome.fieldCorrelations["Overall Band Score"],
+            },
+          }
+        : null
+    );
+    record.evidence.homePdf = {
+      filename: pdfHome ? path.basename(pdfHome) : null,
+      pageCorrelations: analysisHome && analysisHome.pageCorrelations,
+      fieldCorrelations: analysisHome && analysisHome.fieldCorrelations,
+    };
+  }
+
+  /* 10. API failure and retry preserve truthful error state. */
+  await authAs(tokens.eligible);
+  await setRule({
+    method: "GET",
+    pathIncludes: `/api/v1/admin/feedback-status/${ids.users.eligible}/${schedules.s1._id}`,
+    mode: "respond",
+    times: 1,
+    status: 503,
+    body: { message: "P2H injected TRF failure" },
+    scenario: "TRFS",
+  });
+  const seqFail = await ledgerSeq();
+  await navigate(`${FE}/dashboard/trf?scheduleId=${schedules.s1._id}`, { settle: 1200 });
+  let errorShown = true;
+  try {
+    await waitFor(
+      `Boolean(document.querySelector('[data-trf-state="trf-error"]'))`,
+      20000,
+      "TRF error state"
+    );
+  } catch (error) {
+    errorShown = false;
+    record.evidence.errorStateError = error.message;
+  }
+  const domError = await trfDomSnapshot();
+  check(
+    record,
+    "TRFS injected API failure shows truthful error state, no data, no export",
+    errorShown &&
+      domError.state === "trf-error" &&
+      /Could not load your Test Report Form/i.test(domError.stateText || "") &&
+      /P2H injected TRF failure|503|Request failed/i.test(domError.stateText || "") &&
+      /Retry/.test(domError.stateText || "") &&
+      !domError.downloadButton &&
+      domError.pages === 0 &&
+      !domError.norm.includes("P2H Synthetic Centre") &&
+      !domError.norm.includes("7.5"),
+    {
+      errorShown,
+      stateText: domError.stateText,
+      pages: domError.pages,
+      downloadButton: domError.downloadButton,
+    }
+  );
+  await clearRules();
+  await clickText("Retry", "button");
+  let retryRecovered = true;
+  try {
+    await waitFor(
+      `(function(){
+         const b=[...document.querySelectorAll("button")].find(x=>/Download PDF/i.test(x.innerText||""));
+         const t=document.body?document.body.innerText:"";
+         return t.includes("P2H Synthetic Centre") && t.includes("P2H-SCHEME") && b && !b.disabled && !document.querySelector('[data-trf-state="trf-error"]');
+       })()`,
+      30000,
+      "TRF retry recovery"
+    );
+  } catch (error) {
+    retryRecovered = false;
+    record.evidence.retryError = error.message;
+  }
+  const domRetry = await trfDomSnapshot();
+  const rowsFail = await ledgerSince(seqFail);
+  const failFeedbackRows = rowsFail.filter(
+    (row) => row.path === `/api/v1/admin/feedback-status/${ids.users.eligible}/${schedules.s1._id}`
+  );
+  check(
+    record,
+    "TRFS retry after API failure recovers the verified s1 result",
+    retryRecovered &&
+      domRetry.centre === "P2H Synthetic Centre" &&
+      domRetry.overall === "7.0" &&
+      domRetry.downloadEnabled &&
+      failFeedbackRows.some((row) => row.status === 503 && row.injected === true) &&
+      failFeedbackRows.some((row) => row.status === 200 && row.injected === false),
+    {
+      retryRecovered,
+      feedbackRows: failFeedbackRows.map((row) => `${row.status}${row.injected ? "(injected)" : ""}`),
+      scores: [domRetry.listening, domRetry.reading, domRetry.writing, domRetry.speaking, domRetry.overall],
+    }
+  );
+
+  /* 11. Delayed previous-schedule response cannot overwrite the new schedule. */
+  await setRule({
+    method: "GET",
+    pathIncludes: `/api/v1/admin/feedback-status/${ids.users.eligible}/${schedules.s1._id}`,
+    mode: "delay",
+    times: 1,
+    delayMs: 2500,
+    scenario: "TRFS-race",
+  });
+  const seqRace = await ledgerSeq();
+  await navigate(`${FE}/dashboard/trf?scheduleId=${schedules.s1._id}`, { settle: 700 });
+  let raceSwitched = false;
+  let raceReady = true;
+  try {
+    await waitFor(
+      `(function(){const s=document.querySelector("#trf-schedule"); return Boolean(s && s.value===${JSON.stringify(schedules.s1._id)});})()`,
+      10000,
+      "race initial selector"
+    );
+    raceSwitched = await setInput("#trf-schedule", schedules.s2._id, 0);
+    await waitFor(
+      `(function(){
+         const b=[...document.querySelectorAll("button")].find(x=>/Download PDF/i.test(x.innerText||""));
+         const t=document.body?document.body.innerText:"";
+         return t.includes("P2H Synthetic Centre S2") && t.includes("P2H-SCHEME-S2") && b && !b.disabled;
+       })()`,
+      20000,
+      "race s2 result"
+    );
+  } catch (error) {
+    raceReady = false;
+    record.evidence.raceError = error.message;
+  }
+  await delay(3200);
+  const domRace = await trfDomSnapshot();
+  const rowsRace = await ledgerSince(seqRace);
+  const raceFeedbackRows = getRows(rowsRace).filter((row) =>
+    row.path.startsWith("/api/v1/admin/feedback-status/")
+  );
+  check(
+    record,
+    "TRFS late previous-schedule response cannot overwrite the newly selected result",
+    raceSwitched &&
+      raceReady &&
+      domRace.selectorValue === schedules.s2._id &&
+      domRace.centre === "P2H Synthetic Centre S2" &&
+      domRace.scheme === "P2H-SCHEME-S2" &&
+      domRace.overall === "6.0" &&
+      domRace.speaking === "5.5" &&
+      !domRace.norm.includes("Synthetic P2H listening feedback.") &&
+      domRace.downloadEnabled &&
+      raceFeedbackRows.some((row) => row.path.includes(`/${schedules.s1._id}`)) &&
+      raceFeedbackRows.some((row) => row.path.includes(`/${schedules.s2._id}`)),
+    {
+      raceSwitched,
+      raceReady,
+      selectorValue: domRace.selectorValue,
+      centre: domRace.centre,
+      scheme: domRace.scheme,
+      scores: [domRace.listening, domRace.reading, domRace.writing, domRace.speaking, domRace.overall],
+      feedbackPaths: raceFeedbackRows.map((row) => `${row.path} ${row.status}`),
+    }
+  );
+  await clearRules();
+
+  /* 12. Unauthenticated browser access is redirected and cannot export. */
+  await navigate(`${FE}/terms-and-conditions`, { settle: 400 });
+  await evaluate(
+    `try{localStorage.removeItem("accessToken");sessionStorage.clear();}catch(e){};document.cookie="accessToken=; Max-Age=0; path=/";`
+  );
+  await navigate(`${FE}/dashboard/trf?scheduleId=${schedules.s1._id}`, { settle: 1500 });
+  let redirected = true;
+  try {
+    await waitFor(`location.pathname.startsWith("/login")`, 15000, "login redirect");
+  } catch (error) {
+    redirected = false;
+    record.evidence.loginRedirectError = error.message;
+  }
+  const unauthUrl = await currentUrl();
+  const unauthDom = await trfDomSnapshot().catch(() => ({
+    downloadButton: false,
+    pages: 0,
+    norm: "",
+  }));
+  check(
+    record,
+    "TRFS unauthenticated browser access is redirected to login without TRF data or export",
+    redirected &&
+      /\/login/.test(unauthUrl) &&
+      !unauthDom.downloadButton &&
+      unauthDom.pages === 0 &&
+      !unauthDom.norm.includes("P2H Eligible Student") &&
+      !unauthDom.norm.includes("P2H Synthetic Centre"),
+    { redirected, url: unauthUrl, pages: unauthDom.pages, downloadButton: unauthDom.downloadButton }
+  );
+
+  check(
+    record,
+    "TRFS no unexpected page exception occurred during the student TRF matrix",
+    runtime.pageErrors.length === errorsBefore,
+    runtime.pageErrors.slice(errorsBefore)
+  );
+
+  record.evidence.trfs = {
+    backend: {
+      ownFeedback: ownFeedback.status,
+      ownAdmin: ownAdmin.status,
+      crossFeedback: crossFeedback.status,
+      crossAdmin: crossAdmin.status,
+      crossBookings: crossBookings.status,
+      noToken: noTokenFeedback.status,
+      badToken: badTokenAdmin.status,
+      staffCross: staffCross.status,
+    },
+    s1: {
+      endpoints: trfEndpointRows(apiRows1).map((row) => `${row.method} ${row.path} ${row.status}`),
+      dom: {
+        centre: dom1.centre,
+        scheme: dom1.scheme,
+        scores: [dom1.listening, dom1.reading, dom1.writing, dom1.speaking, dom1.overall],
+        dates: [dom1.testDate, dom1.resultDate, dom1.dateOfBirth],
+      },
+      pdf: analysisS1 && {
+        filename: pdfS1 ? path.basename(pdfS1) : null,
+        bytes: analysisS1.info.bytes,
+        pages: analysisS1.info.pages,
+        images: analysisS1.actualPages.length,
+        signatures: analysisS1.actualPages.map(rasterSignature),
+        extractableTextLength: analysisS1.info.text.length,
+        pageCorrelations: analysisS1.pageCorrelations,
+        fieldCorrelations: analysisS1.fieldCorrelations,
+      },
+    },
+    s2: {
+      endpoints: trfEndpointRows(apiRows2).map((row) => `${row.method} ${row.path} ${row.status}`),
+      dom: {
+        centre: dom2.centre,
+        scheme: dom2.scheme,
+        scores: [dom2.listening, dom2.reading, dom2.writing, dom2.speaking, dom2.overall],
+        dates: [dom2.testDate, dom2.resultDate],
+      },
+      pdf: analysisS2 && {
+        filename: pdfS2 ? path.basename(pdfS2) : null,
+        bytes: analysisS2.info.bytes,
+        pages: analysisS2.info.pages,
+        images: analysisS2.actualPages.length,
+        signatures: analysisS2.actualPages.map(rasterSignature),
+        extractableTextLength: analysisS2.info.text.length,
+        pageCorrelations: analysisS2.pageCorrelations,
+        fieldCorrelations: analysisS2.fieldCorrelations,
+      },
+    },
+    stateChecks: {
+      foreignRejected,
+      invalidRejected,
+      noBookingShown,
+      emptyShown,
+      incompleteShown,
+      missingFeedbackShown,
+      homeReady,
+      errorShown,
+      retryRecovered,
+      raceSwitched,
+      raceReady,
+      redirected,
+    },
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -3018,6 +4909,7 @@ async function main() {
   await runScenario("PDF6", "Teacher TRF schedule PDF export", pdf6, { smoke: false });
   await runScenario("PDF7", "Teacher schedule/detail PDF export", pdf7, { smoke: false });
   await runScenario("PDF8", "FinalTRFPage rasterized PDF export", pdf8, { smoke: false });
+  await runScenario("TRFS", "student TRF retrieval, ownership and PDF accuracy", trfs, { smoke: false });
 
   const executed = scenarios.filter((s) => s.status !== "NOT RUN");
   const failed = executed.filter((s) => s.status !== "PASS");

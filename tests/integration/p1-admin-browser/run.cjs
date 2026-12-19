@@ -89,6 +89,8 @@ const EXPECTED = Object.freeze({
   originSuiteSha: "68B82EF2E68D818C2288367EC18071C1C48D09B11BC9B110ECEA349247BEB317",
   frontendPackageSha: "87B95C5E06ABAC443BBEB12AC3A3C5B8CCAE1874AEBC9F2D8A86B1CAA5057600",
   frontendLockSha: "04252DCFAC686AD3535E5DA78D7D690338CDA88C3A02CFCC7D9A48D42FE1C762",
+  trfPageSha: "860FFDD0F5C2D191ABE2EF9D395D044DADBB109C4CAF61894804805A22660933",
+  trfTestSuiteSha: "D8CC086BFFF2AA3F5CD85DEB319E545D96324FEAADC37217BE693A9C32CBC1DC",
   backendPackageSha: "84A00FAE2990550EDE31926EDF153BA167470E62B417492A67B97F0BED684E8C",
   backendLockSha: "BB77125202E6D98B7DEDCDC9CACEC2B5D9A3E739051B3BD8E9A90A2CA9D1BEE6",
 });
@@ -478,7 +480,7 @@ function preflight() {
     return `${branch} @ ${git(["rev-parse", "--short", "HEAD"], FRONTEND_ROOT)}`;
   });
 
-  guard("accepted IMG1-C1 artifacts preserved", () => {
+  guard("accepted protected application artifacts are preserved", () => {
     const pairs = [
       ["next.config.js", EXPECTED.nextConfigSha],
       ["tests/p2-image-host-policy.test.mjs", EXPECTED.imageSuiteSha],
@@ -486,6 +488,8 @@ function preflight() {
       ["tests/p2-api-origin-validation.test.mjs", EXPECTED.originSuiteSha],
       ["package.json", EXPECTED.frontendPackageSha],
       ["package-lock.json", EXPECTED.frontendLockSha],
+      ["src/app/(withDashboard)/dashboard/trf/page.tsx", EXPECTED.trfPageSha],
+      ["tests/phase03a-pdf-stack.test.mjs", EXPECTED.trfTestSuiteSha],
     ];
     for (const [file, expected] of pairs) {
       const actual = sha256File(path.join(FRONTEND_ROOT, file));
@@ -513,14 +517,20 @@ function preflight() {
       .split("\n")
       .filter(Boolean);
     const allowedPrefixes = ["tests/integration/p1-admin-browser/", "tests/integration/p2-h/"];
+    // P2-H-TRF-C1: only the exact approved LUM-I92 corrective application file
+    // and its focused regression test file are allowed outside integration dirs.
+    const allowedExact = new Set([
+      "src/app/(withDashboard)/dashboard/trf/page.tsx",
+      "tests/phase03a-pdf-stack.test.mjs",
+    ]);
     const offending = status.filter((line) => {
       let file = line.slice(3);
       const arrow = file.indexOf(" -> ");
       if (arrow >= 0) file = file.slice(arrow + 4);
-      return !allowedPrefixes.some((prefix) => file.startsWith(prefix));
+      return !allowedExact.has(file) && !allowedPrefixes.some((prefix) => file.startsWith(prefix));
     });
     if (offending.length) throw new Error(offending.join(" | "));
-    return status.length === 0 ? "clean" : `${status.length} integration path(s) only`;
+    return status.length === 0 ? "clean" : `${status.length} approved corrective path(s) only`;
   });
 
   guard("exactly the five authorised integration paths are present", () => {

@@ -11,6 +11,15 @@ Nothing here is part of the ordinary unit-test inventory. The five files are
 `.cjs`/`.js`/`.md` and are executed explicitly; they are never picked up by the
 17 `tests/*.test.mjs` suites, and no npm script or CI workflow was added.
 
+**P2-H-TRF-C1 worktree/vetting reconciliation:** the P1 gate now accepts the
+exact approved LUM-I92 corrective paths `src/app/(withDashboard)/dashboard/trf/page.tsx`
+and `tests/phase03a-pdf-stack.test.mjs` in addition to the integration
+directories, and pins their reviewed bytes alongside the six prior protected
+artifacts (8 total). No directory-level application exemption is permitted;
+any other application or dependency change still fails the entry gate. The
+frozen P1 harness, fixture, outbound guard, execution counts (36/36 × 2) and
+preflight count (9/9) are unchanged.
+
 ## Contents
 
 | File | Role |
@@ -58,10 +67,14 @@ The entry gate verifies, before any install or process start:
 - canonical frontend on `feat/production-parity-migration`, HEAD containing the
   developer-committed IMG1-C1 revision `189ae2e`;
 - accepted artifact hashes: `next.config.js`, the image-policy suite,
-  `src/lib/config.ts`, the API-origin suite, and both dependency manifests;
+  `src/lib/config.ts`, the API-origin suite, both dependency manifests, the
+  approved LUM-I92 student TRF corrective `src/app/(withDashboard)/dashboard/trf/page.tsx`
+  and its focused regression suite `tests/phase03a-pdf-stack.test.mjs` (8 pinned
+  artifacts);
 - 48 `page.tsx` files, 17 permanent suites, 3 support modules;
 - no tracked-file modification outside the integration directories
-  (`tests/integration/p1-admin-browser/` and `tests/integration/p2-h/`);
+  (`tests/integration/p1-admin-browser/` and `tests/integration/p2-h/`) except
+  the exact approved LUM-I92 corrective application/test paths above;
 - backend HEAD `5f5bfbb` (P3-FAST-01 CORS preflight caching corrective,
   parent `d86f5b9`; only `app.js` and `tests/hotfix/fix-cors-patch.test.js`
   changed; dependency manifests unchanged), clean, with matching manifests;

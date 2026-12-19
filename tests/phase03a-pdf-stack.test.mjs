@@ -195,3 +195,44 @@ test("T09 — the Phase 04 API-origin configuration boundary is enforced safely"
     "the fail-closed API-origin build guard must not be introduced before Phase 04"
   );
 });
+
+test("T10 — student TRF page uses schedule-scoped authenticated owner contracts", () => {
+  const trf = codeOnly(source("src/app/(withDashboard)/dashboard/trf/page.tsx"));
+  assert.match(trf, /import http from "@\/lib\/http";/, "student TRF must use the authorized HTTP client");
+  assert.doesNotMatch(trf, /import axios from "axios";/, "student TRF must not bypass the authorized HTTP client");
+  assert.match(trf, /getUserIdOnlyFromToken\(\)/, "identity must come from the JWT");
+  assert.doesNotMatch(trf, /searchParams\.get\("userId"\)/, "a query userId must never override the session identity");
+  assert.match(trf, /\/api\/v1\/user\/bookings\/\$\{encodeURIComponent\(userId\)\}/, "must load the student's own live bookings");
+  assert.match(trf, /\/api\/v1\/user\/status\/\$\{encodeURIComponent\(userId\)\}/, "must load the student's own profile data");
+  assert.match(trf, /selectedScheduleKey/, "must resolve an explicit eligible schedule selection");
+
+  for (const endpoint of ["feedback-status", "get-admin-section"]) {
+    const suffixes = [
+      ...trf.matchAll(new RegExp(`/api/v1/admin/${endpoint}/([^\`"']+)`, "g")),
+    ].map((match) => match[1]);
+    assert.ok(suffixes.length > 0, `${endpoint} endpoint must be called`);
+    for (const suffix of suffixes) {
+      assert.match(
+        suffix,
+        /^\$\{[^}]+\}\/\$\{[^}]+\}/,
+        `${endpoint} must always be requested with userId and scheduleId, got ${suffix}`
+      );
+    }
+  }
+  assert.match(trf, /AbortController/, "schedule changes must cancel in-flight requests");
+  assert.match(trf, /requestSeqRef/, "stale responses must not overwrite the current schedule");
+});
+
+test("T11 — student TRF PDF export requires a verified complete result state", () => {
+  const trf = codeOnly(source("src/app/(withDashboard)/dashboard/trf/page.tsx"));
+  assert.match(trf, /if \(trfState !== "ready"\)/, "the export handler must guard on the verified ready state");
+  assert.match(trf, /\{trfState === "ready" && \(/, "the PDF button must only render for a complete verified result");
+  assert.match(trf, /Download PDF is unavailable until the result is complete/, "incomplete results must be truthful");
+  assert.match(trf, /state: "empty"/, "missing results must be distinguished from a completed TRF");
+  assert.match(trf, /state: "incomplete"/, "partial results must not masquerade as complete");
+  assert.match(
+    trf,
+    /\.save\(`IELTS_TRF_\$\{formData\.firstName \|\| "Candidate"\}\.pdf`\)/,
+    "the existing PDF filename contract stays in place"
+  );
+});

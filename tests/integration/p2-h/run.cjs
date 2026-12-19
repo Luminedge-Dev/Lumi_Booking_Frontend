@@ -102,8 +102,13 @@ const AUTHORISED_FILES = [
   "README.md",
 ];
 
-/* The tracked integration infrastructure paths the authorised correctives may change. */
+/* The tracked corrective paths the authorised slices may change. P2-H-TRF-C1
+ * permits the exact application path for the LUM-I92 student TRF correction
+ * and its focused regression test assertion file only; no directory-level
+ * application exemption exists. */
 const CORRECTIVE_PATHS = Object.freeze([
+  "src/app/(withDashboard)/dashboard/trf/page.tsx",
+  "tests/phase03a-pdf-stack.test.mjs",
   "tests/integration/p1-admin-browser/README.md",
   "tests/integration/p1-admin-browser/run.cjs",
   "tests/integration/p2-h/README.md",
@@ -118,10 +123,17 @@ const CORRECTIVE_PATHS = Object.freeze([
  * that review is rejected by the lifecycle gate. run.cjs/README remain the
  * candidate-review pair (runner hash pinned via --expect-runner-sha). */
 const P2H_IMMUTABLE_HASHES = Object.freeze({
-  "fixture.cjs": "7CC521CE0FFEFB3987C6F2FDD4ECBC862376ACB146881C23DEF2E407499C23E9",
+  "fixture.cjs": "3B4F6A0A4A637344793CC71D8DF02FCF25CA2A2E9EDEBAD72D3EC6CD7B5CEAC1",
   "fault-proxy.cjs": "76456A6AA52B4180A45520FD3751B850CF3A045CF4A4AA6A03737CA1F76292DD",
-  "verify-p2h-browser.js": "B56A83EAB76A8232904B2F517514244C668035745D67E7F4940BCA3356A03B58",
+  "verify-p2h-browser.js": "68E96BEE3BEF97CA6DB7982828A3A9EDD9B3FDF2A479924F7CEA979D1FB13AF4",
   "verify-p2h-services.cjs": "1860B8DF86F75BE824A3CABFB20582D32D98754D122CB076A5E8E45267A7CDE0",
+});
+
+/* P2-H-TRF-C1 reviewed corrective bytes: the exact LUM-I92 application file
+ * and its focused permanent regression assertions. Any drift is rejected. */
+const TRF_CORRECTIVE_HASHES = Object.freeze({
+  "src/app/(withDashboard)/dashboard/trf/page.tsx": "860FFDD0F5C2D191ABE2EF9D395D044DADBB109C4CAF61894804805A22660933",
+  "tests/phase03a-pdf-stack.test.mjs": "D8CC086BFFF2AA3F5CD85DEB319E545D96324FEAADC37217BE693A9C32CBC1DC",
 });
 
 /* Browser scenario identity baseline (P2-H-B 12 accepted groups / 113 checks)
@@ -137,20 +149,21 @@ const SUPPLEMENTARY_SCENARIO_IDS = Object.freeze([
   "KBD",
   "TRFB",
   "PDF1", "PDF2", "PDF3", "PDF4", "PDF5", "PDF6", "PDF7", "PDF8",
+  "TRFS",
 ]);
 const MANDATORY_SCENARIO_IDS = Object.freeze([
   ...ACCEPTED_SCENARIO_IDS,
   ...SUPPLEMENTARY_SCENARIO_IDS,
 ]);
-const ACCEPTED_BROWSER_CHECKS = 113;
+const ACCEPTED_BROWSER_CHECKS = 119;
 const BASELINE_SERVICE_CHECKS = 93;
 
 const P1_INTEGRATION_HASHES = Object.freeze({
   "verify-p1g-browser.js": "7946EC8AFB03DF326DF0CE4050AC1BBA2B674FACF6FB48EEC3A9583889B4DA6B",
   "fixture.cjs": "1C7300E834C81677E9847859B35903CFE45DBBB8EC3D369E7EC6E6BCAB9F3AA4",
-  "run.cjs": "4579DE01A65A72A7062F1AB0B43FC576FE896CFB848AA3F87C040BF9078B249B",
+  "run.cjs": "4E117E6BAFC608CAB44B23A701BD4DDBAA6D8E98C9FF44196D2D1C083938AC73",
   "outbound-guard.cjs": "E9CA93D402890C528066C4B66BF8329434B0AFF3436E4E38D3D12EEC28134F0F",
-  "README.md": "D0E07A845B5A13F781E4B2DB439D6E7DBB24FD2748ED76666734D7D83A729106",
+  "README.md": "0D4D25882113FD86A3501041D38046C1B97C279985A0834038B533C8DF7D9D1C",
 });
 
 const PROTECTED_PAIRS = Object.freeze([
@@ -487,6 +500,14 @@ function collectGateFacts({ expectedRunnerSha } = {}) {
       .map((f) => f.replace(/^tests\/integration\/p2-h\//, ""))
       .sort(),
     p2hHashes,
+    trfCorrectiveHashes: Object.fromEntries(
+      Object.keys(TRF_CORRECTIVE_HASHES).map((file) => [
+        file,
+        fs.existsSync(path.join(FRONTEND_ROOT, file))
+          ? sha256File(path.join(FRONTEND_ROOT, file))
+          : null,
+      ])
+    ),
     protectedHashes: PROTECTED_PAIRS.map(([file, expected]) => ({
       file,
       expected,
@@ -613,6 +634,13 @@ function evaluateEntryGate(facts) {
       if (actual !== expected) throw new Error(`${file} ${actual || "missing"}`);
     }
     return `${Object.keys(P2H_IMMUTABLE_HASHES).length} hashes`;
+  });
+  guard("TRF corrective artifact hashes", () => {
+    for (const [file, expected] of Object.entries(TRF_CORRECTIVE_HASHES)) {
+      const actual = facts.trfCorrectiveHashes ? facts.trfCorrectiveHashes[file] : null;
+      if (actual !== expected) throw new Error(`${file} ${actual || "missing"}`);
+    }
+    return `${Object.keys(TRF_CORRECTIVE_HASHES).length} hashes`;
   });
   guard("protected application and dependency hashes", () => {
     for (const entry of facts.protectedHashes) {
@@ -1617,7 +1645,7 @@ function applyPngPredictor(data, columns, colors, bitsPerComponent = 8) {
  * non-white coverage. It is intentionally targeted at jsPDF/html2canvas output
  * and never claims OCR/text extraction for rasterized pages.
  */
-function parsePdfInfo(buffer) {
+function parsePdfInfo(buffer, { includePixels = false } = {}) {
   const latin = buffer.toString("latin1");
   const magic = buffer.slice(0, 5).toString("latin1") === "%PDF-";
   const eof = /%%EOF\s*$/.test(latin.trim());
@@ -1625,6 +1653,7 @@ function parsePdfInfo(buffer) {
   const pages = pageMatches.length;
   const textParts = [];
   const images = [];
+  const rasterImages = [];
 
   const objRe = /(\d+)\s+(\d+)\s+obj\b/g;
   let cursor = 0;
@@ -1733,6 +1762,14 @@ function parsePdfInfo(buffer) {
             if (ink) nonWhite += 1;
           }
           nonWhiteFraction = nonWhite / total;
+          if (includePixels) {
+            rasterImages.push({
+              width,
+              height,
+              channels,
+              data: Buffer.from(decoded.subarray(0, total * channels)),
+            });
+          }
         }
       }
       images.push({
@@ -1763,11 +1800,150 @@ function parsePdfInfo(buffer) {
     images: images.length,
     imageDetails: images,
     imageMaxNonWhiteFraction: imageFractions.length ? Math.max(...imageFractions) : null,
+    ...(includePixels ? { rasterImages } : {}),
   };
 }
 
 function analyzePdfFile(file) {
   return parsePdfInfo(fs.readFileSync(file));
+}
+
+function analyzePdfFileWithRasters(file) {
+  return parsePdfInfo(fs.readFileSync(file), { includePixels: true });
+}
+
+/**
+ * Minimal dependency-free PNG decoder for Chromium/CDP screenshots (8-bit,
+ * non-interlaced RGB/RGBA/gray). Used only by the raster correspondence
+ * verification; no OCR or text extraction is claimed for raster PDF pages.
+ */
+function decodePng(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 8) throw new Error("invalid PNG buffer");
+  const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  if (!buffer.subarray(0, 8).equals(signature)) throw new Error("invalid PNG signature");
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  let interlace = 0;
+  const idats = [];
+  while (offset + 8 <= buffer.length) {
+    const length = buffer.readUInt32BE(offset);
+    const type = buffer.toString("latin1", offset + 4, offset + 8);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    if (dataEnd + 4 > buffer.length) break;
+    if (type === "IHDR") {
+      width = buffer.readUInt32BE(dataStart);
+      height = buffer.readUInt32BE(dataStart + 4);
+      bitDepth = buffer[dataStart + 8];
+      colorType = buffer[dataStart + 9];
+      interlace = buffer[dataStart + 12];
+    } else if (type === "IDAT") {
+      idats.push(buffer.subarray(dataStart, dataEnd));
+    } else if (type === "IEND") {
+      break;
+    }
+    offset = dataEnd + 4;
+  }
+  if (!width || !height) throw new Error("PNG missing dimensions");
+  if (bitDepth !== 8 || interlace !== 0) throw new Error(`unsupported PNG format (${bitDepth}/${interlace})`);
+  const channelsByType = { 0: 1, 2: 3, 4: 2, 6: 4 };
+  const channels = channelsByType[colorType];
+  if (!channels) throw new Error(`unsupported PNG colour type ${colorType}`);
+  const inflated = zlib.inflateSync(Buffer.concat(idats));
+  const data = applyPngPredictor(inflated, width, channels, 8);
+  if (!data) throw new Error("PNG predictor decode failed");
+  return { width, height, channels, data };
+}
+
+/** Downsample an 8-bit raster image into a coarse luminance grid. */
+function rasterToLumaGrid(image, columns = 64, rows = 90) {
+  const { width, height, channels, data } = image || {};
+  if (!width || !height || !channels || !data) return null;
+  const grid = new Array(columns * rows).fill(0);
+  const counts = new Array(columns * rows).fill(0);
+  for (let y = 0; y < height; y += 1) {
+    const gy = Math.min(rows - 1, Math.floor((y * rows) / height));
+    for (let x = 0; x < width; x += 1) {
+      const gx = Math.min(columns - 1, Math.floor((x * columns) / width));
+      const offset = (y * width + x) * channels;
+      let luma;
+      if (channels <= 2) luma = data[offset];
+      else luma = 0.299 * data[offset] + 0.587 * data[offset + 1] + 0.114 * data[offset + 2];
+      const index = gy * columns + gx;
+      grid[index] += luma;
+      counts[index] += 1;
+    }
+  }
+  return grid.map((sum, index) => (counts[index] ? sum / counts[index] : 255));
+}
+
+/** Zero-mean normalised correlation between two equal-length luma grids. */
+function lumaGridCorrelation(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length === 0 || a.length !== b.length) return null;
+  const n = a.length;
+  let meanA = 0;
+  let meanB = 0;
+  for (let i = 0; i < n; i += 1) {
+    meanA += a[i];
+    meanB += b[i];
+  }
+  meanA /= n;
+  meanB /= n;
+  let numerator = 0;
+  let varianceA = 0;
+  let varianceB = 0;
+  for (let i = 0; i < n; i += 1) {
+    const da = a[i] - meanA;
+    const db = b[i] - meanB;
+    numerator += da * db;
+    varianceA += da * da;
+    varianceB += db * db;
+  }
+  if (varianceA === 0 || varianceB === 0) return null;
+  return numerator / Math.sqrt(varianceA * varianceB);
+}
+
+/**
+ * Compare downloaded raster PDF pages with rendered DOM reference grids.
+ * `wrong` (optional) are rendered pages for a different schedule; the match
+ * must both correlate with the expected source and discriminate the wrong one.
+ */
+function evaluateRasterCorrespondence({
+  actual = [],
+  expected = [],
+  wrong = null,
+  minCorrelation = 0.8,
+  minMargin = 0.02,
+} = {}) {
+  const failures = [];
+  if (!Array.isArray(actual) || !Array.isArray(expected) || actual.length === 0) {
+    failures.push("no raster pages to compare");
+  } else if (actual.length !== expected.length) {
+    failures.push(`raster page count ${actual.length} != ${expected.length}`);
+  } else {
+    actual.forEach((grid, index) => {
+      const correlation = lumaGridCorrelation(grid, expected[index]);
+      if (typeof correlation !== "number" || !Number.isFinite(correlation) || correlation < minCorrelation) {
+        failures.push(`page ${index + 1} correlation ${correlation} < ${minCorrelation}`);
+      }
+      if (Array.isArray(wrong) && wrong[index]) {
+        const wrongCorrelation = lumaGridCorrelation(grid, wrong[index]);
+        if (
+          typeof wrongCorrelation === "number" &&
+          typeof correlation === "number" &&
+          correlation - wrongCorrelation < minMargin
+        ) {
+          failures.push(
+            `page ${index + 1} does not discriminate expected (${correlation}) from wrong (${wrongCorrelation})`
+          );
+        }
+      }
+    });
+  }
+  return { ok: failures.length === 0, failures };
 }
 
 function evaluatePdfExpectations(info, expectations = {}) {
@@ -2578,6 +2754,7 @@ function syntheticGateFacts(overrides = {}) {
     p1Files: EXPECTED.p1Files,
     p2hTracked: [...AUTHORISED_FILES].sort(),
     p2hHashes: { ...P2H_IMMUTABLE_HASHES, "run.cjs": "A".repeat(64), "README.md": "B".repeat(64) },
+    trfCorrectiveHashes: { ...TRF_CORRECTIVE_HASHES },
     protectedHashes: PROTECTED_PAIRS.map(([file, expected]) => ({ file, expected, actual: expected })),
     p1Hashes: Object.entries(P1_INTEGRATION_HASHES).map(([file, expected]) => ({ file, expected, actual: expected })),
     guardSha: EXPECTED.guardSha,
@@ -2848,6 +3025,52 @@ function runGateSelfTest() {
       ok: false,
       mode: "baseline",
       finalAcceptance: true,
+    },
+    {
+      name: "authorised TRF application corrective paths accepted in candidate",
+      facts: syntheticGateFacts({
+        status: {
+          staged: [],
+          unstaged: [
+            "src/app/(withDashboard)/dashboard/trf/page.tsx",
+            "tests/phase03a-pdf-stack.test.mjs",
+          ],
+          untracked: [],
+        },
+      }),
+      ok: true,
+      mode: "candidate",
+      finalAcceptance: false,
+    },
+    {
+      name: "unrelated TRF-adjacent application modification rejected",
+      facts: syntheticGateFacts({
+        status: {
+          staged: [],
+          unstaged: ["src/components/FinalTRFPage.tsx"],
+          untracked: [],
+        },
+      }),
+      ok: false,
+      mode: "invalid",
+      finalAcceptance: false,
+    },
+    {
+      name: "modified authorised TRF application bytes rejected",
+      facts: syntheticGateFacts({
+        status: {
+          staged: [],
+          unstaged: ["src/app/(withDashboard)/dashboard/trf/page.tsx"],
+          untracked: [],
+        },
+        trfCorrectiveHashes: {
+          ...TRF_CORRECTIVE_HASHES,
+          "src/app/(withDashboard)/dashboard/trf/page.tsx": "0".repeat(64),
+        },
+      }),
+      ok: false,
+      mode: "candidate",
+      finalAcceptance: false,
     },
   ];
 
@@ -3463,7 +3686,7 @@ function runSupplementarySelfTest() {
     ];
     record("incorrect TRF chart labels rejected", !validateChartMapping(extractedWrongLabels, chartExpected).ok);
 
-    const acceptedCounts = [8, 13, 5, 5, 7, 5, 36, 3, 12, 10, 5, 4];
+    const acceptedCounts = [8, 13, 5, 5, 7, 5, 36, 3, 12, 10, 5, 10];
     const syntheticScenario = (id, checks) => ({
       id,
       status: "PASS",
@@ -3475,8 +3698,8 @@ function runSupplementarySelfTest() {
     ];
     const coverageOk = summariseBrowserReport({ scenarios: fullScenarios, expectedIds: MANDATORY_SCENARIO_IDS });
     record(
-      "complete browser scenario coverage accepted (12 accepted/113 checks + supplementary)",
-      coverageOk.ok && coverageOk.acceptedChecks === 113 && coverageOk.supplementaryScenarios === SUPPLEMENTARY_SCENARIO_IDS.length,
+      "complete browser scenario coverage accepted (12 accepted/119 checks + supplementary)",
+      coverageOk.ok && coverageOk.acceptedChecks === 119 && coverageOk.supplementaryScenarios === SUPPLEMENTARY_SCENARIO_IDS.length,
       `${coverageOk.acceptedChecks}/${coverageOk.supplementaryScenarios}`
     );
     const missing = fullScenarios.filter((scenario) => scenario.id !== "PDF8");
@@ -3497,6 +3720,28 @@ function runSupplementarySelfTest() {
     record(
       "accepted browser assertion baseline drift rejected",
       !summariseBrowserReport({ scenarios: acceptedDrift, expectedIds: MANDATORY_SCENARIO_IDS }).ok
+    );
+
+    const rasterA = Array.from({ length: 64 * 90 }, (_, index) => (index * 13) % 251);
+    const rasterB = Array.from({ length: 64 * 90 }, (_, index) => 255 - ((index * 13) % 251));
+    record(
+      "matching raster pages accepted by correspondence validator",
+      evaluateRasterCorrespondence({ actual: [rasterA], expected: [rasterA], minCorrelation: 0.75 }).ok,
+      lumaGridCorrelation(rasterA, rasterA)
+    );
+    record(
+      "mismatched raster page rejected by correspondence validator",
+      !evaluateRasterCorrespondence({ actual: [rasterA], expected: [rasterB], minCorrelation: 0.75 }).ok
+    );
+    record(
+      "non-discriminating wrong-schedule raster rejected",
+      !evaluateRasterCorrespondence({
+        actual: [rasterA],
+        expected: [rasterA],
+        wrong: [rasterA],
+        minCorrelation: 0.75,
+        minMargin: 0.02,
+      }).ok
     );
   } finally {
     try {
@@ -3612,8 +3857,14 @@ module.exports = {
   MANDATORY_SCENARIO_IDS,
   ACCEPTED_BROWSER_CHECKS,
   BASELINE_SERVICE_CHECKS,
+  TRF_CORRECTIVE_HASHES,
   parsePdfInfo,
   analyzePdfFile,
+  analyzePdfFileWithRasters,
+  decodePng,
+  rasterToLumaGrid,
+  lumaGridCorrelation,
+  evaluateRasterCorrespondence,
   evaluatePdfExpectations,
   evaluateBusinessInvariants,
   validateIdempotencyEvidence,

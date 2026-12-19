@@ -339,6 +339,231 @@ function buildPlan(referenceMs) {
     },
   };
 
+  // Distinguishable second result for the same student on schedule s2
+  // (booking b8). Supplementary fields are excluded from the fixture
+  // inventory/fingerprint so the accepted P2-H fixture contract is unchanged.
+  eligibleUser.resultsBySchedule[SCHEDULE.s2] = [
+    {
+      segment: "listening",
+      marks: "6",
+      feedback: "Synthetic P2H S2 listening feedback.",
+      timestamp: new Date(referenceMs - 1 * DAY_MS).toISOString(),
+    },
+    {
+      segment: "reading",
+      marks: "6.5",
+      feedback: "Synthetic P2H S2 reading feedback.",
+      timestamp: new Date(referenceMs - 1 * DAY_MS).toISOString(),
+    },
+    {
+      segment: "writing",
+      marks: {
+        task1_overall: "5.0",
+        task1_TA: "5",
+        task1_CC: "5",
+        task1_LR: "5",
+        task1_GRA: "5",
+        task2_overall: "6.0",
+        task2_TR: "6",
+        task2_CC: "6",
+        task2_LR: "6",
+        task2_GRA: "6",
+      },
+      feedback: {
+        writingTask1: ["Synthetic P2H S2 Task 1 note."],
+        writingTask2: ["Synthetic P2H S2 Task 2 note."],
+        task1Notes: ["Synthetic S2 TA note", "", "", "", ""],
+        task2Notes: ["Synthetic S2 TR note", "", "", "", ""],
+      },
+      admin: "Synthetic P2H S2 Writing Sign",
+      timestamp: new Date(referenceMs - 1 * DAY_MS).toISOString(),
+    },
+    {
+      segment: "speaking",
+      marks: { FC: "5.5", LR: "5.5", GRA: "5.5", PRO: "5.5", Total: "5.5" },
+      feedback: "Synthetic P2H S2 speaking feedback.",
+      admin: "Synthetic P2H S2 Speaking Sign",
+      timestamp: new Date(referenceMs - 1 * DAY_MS).toISOString(),
+    },
+  ];
+  eligibleUser.feedbackStatusBySchedule[SCHEDULE.s2] = {
+    listening: true,
+    reading: true,
+    writing: true,
+    speaking: true,
+  };
+  eligibleUser.adminSectionBySchedule[SCHEDULE.s2] = {
+    adminComments: "Synthetic P2H S2 Admin Comment",
+    schemeCode: "P2H-SCHEME-S2",
+    resultDate: dhakaDateString(referenceMs + 8 * DAY_MS),
+    adminSignature: "Synthetic P2H S2 Admin Sign",
+    overallScore: "6.0",
+    proficiencyLevel: "Competent User",
+    centreName: "P2H Synthetic Centre S2",
+    testDate: dhakaDateString(referenceMs + 7 * DAY_MS),
+  };
+
+  // Home booking (keyed by booking id, per the Home TRF contract) with a
+  // legitimate zero Listening band and a derived Overall score (no stored
+  // admin overallScore): distinguishes zero from unavailable data.
+  const homeUser = users.find((user) => user.key === "home");
+  homeUser.dateOfBirth = "1999-11-30";
+  homeUser.sex = "F";
+  homeUser.resultsBySchedule = {
+    [BOOKING.b2]: [
+      {
+        segment: "listening",
+        marks: "0",
+        feedback: "Synthetic P2H Home listening feedback.",
+        timestamp: new Date(referenceMs - 1 * DAY_MS).toISOString(),
+      },
+      {
+        segment: "reading",
+        marks: "6",
+        feedback: "Synthetic P2H Home reading feedback.",
+        timestamp: new Date(referenceMs - 1 * DAY_MS).toISOString(),
+      },
+      {
+        segment: "writing",
+        marks: {
+          task1_overall: "6.0",
+          task1_TA: "6",
+          task1_CC: "6",
+          task1_LR: "6",
+          task1_GRA: "6",
+          task2_overall: "6.0",
+          task2_TR: "6",
+          task2_CC: "6",
+          task2_LR: "6",
+          task2_GRA: "6",
+        },
+        feedback: {
+          writingTask1: ["Synthetic P2H Home Task 1 note."],
+          writingTask2: ["Synthetic P2H Home Task 2 note."],
+          task1Notes: ["Synthetic Home TA note", "", "", "", ""],
+          task2Notes: ["Synthetic Home TR note", "", "", "", ""],
+        },
+        admin: "Synthetic P2H Home Writing Sign",
+        timestamp: new Date(referenceMs - 1 * DAY_MS).toISOString(),
+      },
+      {
+        segment: "speaking",
+        marks: { FC: "6", LR: "6", GRA: "6", PRO: "6", Total: "6" },
+        feedback: "Synthetic P2H Home speaking feedback.",
+        admin: "Synthetic P2H Home Speaking Sign",
+        timestamp: new Date(referenceMs - 1 * DAY_MS).toISOString(),
+      },
+    ],
+  };
+  homeUser.feedbackStatusBySchedule = {
+    [BOOKING.b2]: { listening: true, reading: true, writing: true, speaking: true },
+  };
+  homeUser.adminSectionBySchedule = {
+    [BOOKING.b2]: {
+      adminComments: "Synthetic P2H Home Admin Comment",
+      schemeCode: "P2H-SCHEME-HOME",
+      resultDate: dhakaDateString(referenceMs + 7 * DAY_MS),
+      adminSignature: "Synthetic P2H Home Admin Sign",
+      overallScore: null,
+      proficiencyLevel: "Modest User",
+      centreName: "P2H Synthetic Home Centre",
+      testDate: dhakaDateString(referenceMs + 6 * DAY_MS),
+    },
+  };
+
+  // Complete marks with missing feedback for Reading/Writing/Speaking
+  // (other user's s2 result): verifies truthful feedback availability without
+  // fabricating feedback values.
+  const otherUser = users.find((user) => user.key === "other");
+  otherUser.dateOfBirth = "1998-07-04";
+  otherUser.sex = "M";
+  otherUser.resultsBySchedule = {
+    [SCHEDULE.s2]: [
+      {
+        segment: "listening",
+        marks: "5.5",
+        feedback: "Synthetic P2H Other listening feedback.",
+        timestamp: new Date(referenceMs - 1 * DAY_MS).toISOString(),
+      },
+      {
+        segment: "reading",
+        marks: "5.5",
+        feedback: "",
+        timestamp: new Date(referenceMs - 1 * DAY_MS).toISOString(),
+      },
+      {
+        segment: "writing",
+        marks: {
+          task1_overall: "5.5",
+          task1_TA: "5.5",
+          task1_CC: "5.5",
+          task1_LR: "5.5",
+          task1_GRA: "5.5",
+          task2_overall: "5.5",
+          task2_TR: "5.5",
+          task2_CC: "5.5",
+          task2_LR: "5.5",
+          task2_GRA: "5.5",
+        },
+        feedback: {
+          writingTask1: [],
+          writingTask2: [],
+          task1Notes: [],
+          task2Notes: [],
+        },
+        admin: "Synthetic P2H Other Writing Sign",
+        timestamp: new Date(referenceMs - 1 * DAY_MS).toISOString(),
+      },
+      {
+        segment: "speaking",
+        marks: { FC: "5.5", LR: "5.5", GRA: "5.5", PRO: "5.5", Total: "5.5" },
+        feedback: "",
+        admin: "Synthetic P2H Other Speaking Sign",
+        timestamp: new Date(referenceMs - 1 * DAY_MS).toISOString(),
+      },
+    ],
+  };
+  otherUser.feedbackStatusBySchedule = {
+    [SCHEDULE.s2]: { listening: true, reading: false, writing: false, speaking: false },
+  };
+  otherUser.adminSectionBySchedule = {
+    [SCHEDULE.s2]: {
+      adminComments: "Synthetic P2H Other Admin Comment",
+      schemeCode: "P2H-SCHEME-OTHER",
+      resultDate: dhakaDateString(referenceMs + 8 * DAY_MS),
+      adminSignature: "Synthetic P2H Other Admin Sign",
+      overallScore: "5.5",
+      proficiencyLevel: "Competent User",
+      centreName: "P2H Synthetic Centre Other",
+      testDate: dhakaDateString(referenceMs + 7 * DAY_MS),
+    },
+  };
+
+  // Partial result with missing modules/score/final admin section: must never
+  // present a downloadable completed TRF.
+  const staleUser = users.find((user) => user.key === "stale");
+  staleUser.dateOfBirth = "2000-01-02";
+  staleUser.sex = "M";
+  staleUser.resultsBySchedule = {
+    [SCHEDULE.s2]: [
+      {
+        segment: "listening",
+        marks: "6",
+        feedback: "",
+        timestamp: new Date(referenceMs - 1 * DAY_MS).toISOString(),
+      },
+      {
+        segment: "reading",
+        marks: "6.5",
+        feedback: "Synthetic P2H Stale reading feedback.",
+        timestamp: new Date(referenceMs - 1 * DAY_MS).toISOString(),
+      },
+    ],
+  };
+  staleUser.feedbackStatusBySchedule = {
+    [SCHEDULE.s2]: { listening: true, reading: true },
+  };
+
   const courses = [
     { key: "ielts", _id: COURSE.ielts, name: "IELTS", homeBasedSystems: ["Computer-Based"] },
     { key: "pte", _id: COURSE.pte, name: "Pearson PTE", homeBasedSystems: [] },
