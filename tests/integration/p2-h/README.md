@@ -19,7 +19,9 @@ This directory contains **six files only**:
 
 It does **not** change application behaviour, dependencies, configuration,
 authentication, the backend or the frozen reference. P2-H-A is infrastructure
-construction; P2-H-B is the acceptance execution.
+construction; P2-H-B is the acceptance execution; P2-H-B-C1 corrects the
+lifecycle gate and orchestration coverage (`LUM-I86`, `LUM-I87`) without
+changing any application assertion.
 
 The P1 Admin infrastructure under `tests/integration/p1-admin-browser/` is
 **unchanged** and is not extended by this work.
@@ -28,9 +30,15 @@ The P1 Admin infrastructure under `tests/integration/p1-admin-browser/` is
 
 | Role | Path | Revision |
 |---|---|---|
-| Canonical frontend | `Lumi_Booking_Frontend` | `0c6d45a89ff15cfb800da01dd19bf9600b1746e8` |
+| Canonical frontend baseline | `Lumi_Booking_Frontend` | `682dc30538d701373f9f34c1f6c9aca35435ade6` |
 | Backend | `Lumi_Booking_Backend` | `d86f5b9a56297ac64d154ca4755d8a64df5318bc` |
 | Frozen reference | `Luminedge_Booking_Frontend_Production` | `cfae255e2e7f128f5aa7fbd29514e617e13ba020` |
+
+`682dc30` is the committed P2-H-A baseline. The Q-J/LUM-I86 corrective may add
+descendant commits that touch **only** `tests/integration/p2-h/run.cjs` and
+`tests/integration/p2-h/README.md`; the gate accepts that state as
+`committed-corrective`. It does not hardcode the future corrective SHA, so it
+does not become stale when this file is committed.
 
 A local Git identity is not a deployed revision. Nothing here proves a hosting
 association or a deployed build (`LUM-I39`).
@@ -50,13 +58,19 @@ association or a deployed build (`LUM-I39`).
 ## Supported commands
 
 ```bash
-# read-only entry gate
+# read-only, lifecycle-aware entry gate
 node tests/integration/p2-h/run.cjs --mode preflight
 
-# disposable replica set + fixture A/B + fingerprint equality
+# pure gate-predicate simulations (baseline, candidate, successor, negatives)
+node tests/integration/p2-h/run.cjs --mode gate-self-test
+
+# pure stage-accounting / failure-propagation / cleanup-exit simulations
+node tests/integration/p2-h/run.cjs --mode orchestrate-self-test
+
+# disposable replica set + fixture A/B + fingerprint equality (+ services)
 node tests/integration/p2-h/run.cjs --mode fixture
 
-# reconstructed service probes only (no browser)
+# reconstructed service probes only (no browser), including the optimizer
 node tests/integration/p2-h/run.cjs --mode services
 
 # two independent full browser runs (S1-S10, A1-A2)
@@ -66,12 +80,13 @@ node tests/integration/p2-h/run.cjs --mode browser
 # fixture A/B + services + one smoke browser run
 node tests/integration/p2-h/run.cjs --mode self-test
 
-# complete P2-H-B manifest (re-runs everything; does not reuse Stage A evidence)
+# complete executable acceptance manifest; committed state only
 node tests/integration/p2-h/run.cjs --mode all
 ```
 
 `P2H_SCENARIOS=S4,S9,A1` narrows a browser run. `P2H_PHASE=smoke` runs only the
-scenarios marked `smoke` in the harness (S4, S9, A1).
+scenarios marked `smoke` in the harness (S4, S9, A1). Final acceptance must not
+use `P2H_SCENARIOS` to omit a required scenario.
 
 Each browser pass uses **two fresh Edge sessions** over the same backend,
 frontend and fixture: `S1-S9` and `S10,A1,A2`. This avoids cumulative renderer
@@ -87,18 +102,53 @@ node tests/integration/p2-h/run.cjs --mode self-test \
 ```
 
 `--reuse` skips copies, `npm ci` and the build; it never changes any assertion.
-Final evidence must come from a run without `--reuse`.
+`--mode all` refuses `--reuse`, because final acceptance must come from a fresh
+install and build. Final evidence must also come from a clean committed state.
 
-Exit codes: `0` ok, `10` entry gate, `11` setup/build, `12` browser run,
-`13` services, `20` cleanup unconfirmed.
+Exit codes: `0` ok, `10` entry gate (including a refused candidate/dirty
+`--mode all`), `11` setup/build, `12` browser run, `13` services, `14`
+verification stage (tsc/lint/regression/P1/artifact integrity), `20` cleanup
+unconfirmed.
 
 Each component can also be run directly:
 
 ```bash
 node tests/integration/p2-h/fault-proxy.cjs --self-test
 node tests/integration/p2-h/verify-p2h-services.cjs --backend <backend> --mode all \
-     --mongo-uri mongodb://127.0.0.1:<non-27017> --frontend-dir <frontend>
+     --mongo-uri mongodb://127.0.0.1:<non-27017> --frontend-dir <frontend> \
+     [--frontend-origin http://127.0.0.1:<port>]
 ```
+
+## Entry-gate lifecycle (`LUM-I86`)
+
+The gate classifies the repository before anything is installed or started. It
+never accepts an arbitrary descendant merely because it shares an ancestor.
+
+| State | Condition | Final acceptance |
+|---|---|---|
+| `baseline` | `HEAD == 682dc30`, worktree and index clean | yes |
+| `candidate` | `HEAD == 682dc30`, index clean, no untracked files, only `run.cjs` + `README.md` modified in the worktree | **no** — `--mode all` refuses |
+| `committed-corrective` | `HEAD` descends from `682dc30`, clean, and every path touched by `682dc30..HEAD` is `run.cjs` or `README.md` | yes |
+
+The committed-path check uses both the net tree difference **and** every path
+named by commits in the range, so an unauthorised edit that was later reverted
+is still rejected. The tracked count must stay `163`; all protected
+application, dependency, P1 and P2-H immutable hashes are still verified.
+
+Runner identity: the gate prints the SHA-256 of `run.cjs`. In a committed state
+the worktree is the committed blob. A reviewer may pin the reviewed bytes with
+`--expect-runner-sha <sha256>` (or `P2H_EXPECT_RUNNER_SHA`); a mismatch fails
+the gate. There is no skip flag and no unrestricted bypass.
+
+**Post-commit procedure.** After the developer commits this corrective:
+
+1. `node tests/integration/p2-h/run.cjs --mode preflight` → expect
+   `18/18 [committed-corrective]`.
+2. `node tests/integration/p2-h/run.cjs --mode all` → the complete executable
+   manifest below.
+
+A candidate-state `--mode preflight` is expected to pass while reviewing the
+corrective, but that is **not** final acceptance.
 
 ## Fixture reference-time policy
 
@@ -187,7 +237,10 @@ backend, so the backend's own CORS is exercised.
 - The image optimizer (server-side) is exercised only with an explicitly scoped
   synthetic transport (`optimizer-stub.cjs`, generated under the temp root)
   that answers the nine approved URLs and delegates everything else to the
-  guard. No real imgbb/getpublii request is made.
+  guard. No real imgbb/getpublii request is made. `--mode services` and
+  `--mode all` start the built frontend with this transport and pass its origin
+  to the service probe; they never run the optimizer against an ordinary
+  `next start`.
 - A fresh Edge profile is created per run and removed afterwards (with a sweep).
 - Only recorded child PIDs are stopped. The developer's MongoDB service and
   unrelated processes are never touched.
@@ -237,6 +290,57 @@ discrepancy, fixture-precondition defect, harness/fault-injection defect,
 infrastructure/environment limitation, known existing issue, safety breach.
 Only authorised test-infrastructure defects are fixed.
 
+## `--mode all` acceptance manifest
+
+`--mode all` refuses a `candidate` or dirty state and then executes, in order:
+
+| Stage | Executes | Exit |
+|---|---|---|
+| `syntax` | `node --check` on the five code files | 11 |
+| `proxy-self-test` | `fault-proxy.cjs --self-test` (12/12) | 11 |
+| `copies` | tracked frontend (minus `tests/integration/`) and backend copies | 11 |
+| `install` | `npm ci` for backend and frontend | 11 |
+| `hosted-copy` | isolated second frontend copy (including `node_modules`) | 11 |
+| `build-local` | production build with the task-owned loopback proxy origin; route inventory and origin scan | 11 |
+| `hosted-build` | production build with `NETLIFY=true` and `https://api.example.test`; route inventory, synthetic-origin scan, zero loopback | 11 |
+| `typecheck` | `tsc --noEmit` | 14 |
+| `lint` | `npm run lint` | 14 |
+| `mongo` | disposable single-node replica set on loopback, non-27017 | 11 |
+| `fixture` | generations A/B, 30/30 each, fingerprint equality | 11 |
+| `frontend-suites` | 17 permanent suites, `node --test --test-reporter=tap` | 14 |
+| `frontend-suites-serial` | same list with `--test-concurrency=1` | 14 |
+| `backend-suites` | 17 suites against the disposable replica set | 14 |
+| `services-optimizer` | 79 reconstructed service checks **plus** 14 controlled optimizer checks over a synthetic-transport `next start` | 13 |
+| `browser` | two independent S1–S10/A1–A2 runs | 12 |
+| `p1-admin` | committed P1 Admin runner, unchanged (36/36 × 2) | 14 |
+| `artifact-integrity` | re-runs the lifecycle gate with the reviewed runner hash pinned | 14 |
+
+Every stage records id, required flag, exit code, duration and a detail string
+in the JSON summary. A successful orchestrator exit cannot conceal a failed or
+omitted mandatory stage: a required failure stops the sequence and becomes the
+exit code, and the stage list is asserted against `ALL_STAGE_IDS` at runtime.
+
+The optimizer is only executed with the controlled synthetic transport
+(`optimizer-stub.cjs`) and the committed outbound guard. Passing
+`--frontend-origin` alone would let the real optimizer fetch a remote image, so
+the runner never does that.
+
+### Coverage this manifest does **not** provide
+
+`--mode all` is the complete **executable** manifest, not yet the complete P2-H
+acceptance manifest. These remain separate mandatory work items and must never
+be inferred from a green `--mode all`:
+
+- rapid-submission cases A (synchronous DOM events), B (rapid CDP mouse),
+  C (mixed mouse/keyboard) and the existing D;
+- S7 operation-identity and retry analysis with runtime evidence;
+- cross-booking reset and capacity invariants for every affected booking;
+- Enter/Space course-card activation evidence;
+- direct backend CORS behaviour (the proxy forwards real preflights, but the
+  dedicated direct-CORS probe is not part of the orchestrator);
+- TRF Bar-chart runtime rendering;
+- the eight PDF export surfaces not covered by the representative A2 run.
+
 ## P2-H-A versus P2-H-B
 
 - **P2-H-A** builds and validates this infrastructure. Its evidence is
@@ -245,14 +349,23 @@ Only authorised test-infrastructure defects are fixed.
 - **P2-H-B** is the complete manifest: two independent browser runs, A1–A3/A6
   in both where appropriate, A4/A5/A6 once, A7 frontend (normal + serial) and
   backend, A7b, A8 both builds, and final artifact/cleanup verification.
+- **P2-H-B-C1** (this corrective) repairs the stale lifecycle gate and the
+  orchestration/optimizer coverage. It does not itself accept P2-H: the
+  remaining diagnostics above still need to be executed and reviewed.
 
 ## Known limitations
 
 - The fixture is a deterministic equivalent, not a captured production dataset.
 - The browser process is outside the Node outbound guard; CDP interception is
   page-scoped, not OS-level isolation.
-- The optimizer probe requires the synthetic transport; without it the probe is
-  `NOT EXECUTED` rather than claimed.
+- The optimizer probe requires the synthetic transport. `--mode services` and
+  `--mode all` supply it automatically; a direct `verify-p2h-services.cjs` run
+  without `--frontend-origin` reports `NOT EXECUTED` rather than claiming it.
+- A `candidate` worktree is reviewable but is not final acceptance; only a
+  clean `baseline` or `committed-corrective` state may run `--mode all`.
+- The remaining diagnostics listed under the acceptance manifest are not yet
+  implemented in the harness and must be executed separately.
 - Local evidence is never staging or deployment evidence (`LUM-I49`,
   `LUM-I39`).
 - `LUM-I29` remains open; no dependency change is authorised here.
+- No Netlify CDN or hosting-association parity is claimed.
