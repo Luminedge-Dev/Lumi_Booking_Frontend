@@ -306,6 +306,11 @@ schedules. The reschedule page receives a **booking** id.
   `lastIdempotencyHash`, `lastRescheduleOpId`, `rescheduledAt` and
   `rescheduleHistory`.
 - Every schedule slot is restored to the fixture's `seats` baseline.
+- `resetAllBookings()` applies that reset to every fixture booking. Accepted A2
+  calls it before any navigation or API/PDF evidence so earlier accepted
+  scenarios that legitimately reschedule bookings (notably S8 moving b1 from s1
+  to s2) cannot leak state into A2 (LUM-I93); supplementary scenarios use the
+  same helper for case isolation.
 - `sessionStorage` is cleared between independent cases; a reload within the
   same tab intentionally preserves it (that is the contract under test).
 - The fault proxy's rules and scenario label are cleared before each scenario.
@@ -510,8 +515,11 @@ step. Remaining boundaries must still be respected:
   **P2-H-B-C4** added the remaining supplementary coverage for `LUM-I87`.
   **P2-H-TRF-C1** fixes `LUM-I92` in the exact student TRF application path,
   extends A2/PDF8/TRFB and adds TRFS plus focused permanent regression
-  assertions. Both C4 and TRF-C1 must be committed before `--mode all` can run
-  the full committed manifest; candidate evidence is not acceptance.
+  assertions. **P2-H-B-C5** resolves `LUM-I93`: accepted A2 restores all fixture
+  bookings and seat counters through the existing `resetAllBookings()` helper
+  before navigation, so the S8 reschedule of b1 to s2 cannot leak into A2.
+  C4, TRF-C1 and C5 must be committed before `--mode all` can run the full
+  committed manifest; candidate evidence is not acceptance.
 
 ## Known limitations
 
@@ -529,10 +537,11 @@ step. Remaining boundaries must still be respected:
 - jsPDF table exports are verified by extracted text; html2canvas TRF exports
   (A2 student, TRFS student/Home, PDF8 FinalTRFPage) are verified by decoded
   raster-to-rendered-DOM page and field correlation. No OCR is performed.
-- `LUM-I92` is corrected in the uncommitted P2-H-TRF-C1 candidate pending
-  developer commit and committed `--mode all`; `LUM-I91` (TRF >500 truncation)
-  remains open and untouched; no test here claims all-record export completeness
-  above the synthetic dataset.
+- `LUM-I92` is corrected and committed in TRF-C1 (`38d365a`); `LUM-I93` A2
+  fixture-state isolation is corrected in the uncommitted P2-H-B-C5 candidate
+  pending developer commit and committed `--mode all`; `LUM-I91` (TRF >500
+  truncation) remains open and untouched; no test here claims all-record export
+  completeness above the synthetic dataset.
 - Local evidence is never staging or deployment evidence (`LUM-I49`,
   `LUM-I39`).
 - `LUM-I29` remains open; no dependency change is authorised here.

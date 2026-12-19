@@ -1661,6 +1661,11 @@ function rasterSignature(image) {
 }
 
 async function a2(record) {
+  // A2 verifies the original s1 fixture records and the eligible student's s1
+  // TRF. Earlier accepted scenarios (notably S8) legitimately reschedule
+  // booking b1 to s2, so restore the deterministic fixture baseline before
+  // navigating or capturing any API/PDF evidence (LUM-I93).
+  await resetAllBookings();
   fs.rmSync(DOWNLOAD_DIR, { recursive: true, force: true });
   fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
   await send("Page.setDownloadBehavior", { behavior: "allow", downloadPath: DOWNLOAD_DIR }).catch(() => {});
