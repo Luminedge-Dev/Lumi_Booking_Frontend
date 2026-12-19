@@ -27,12 +27,20 @@ baseline with the committed P3-FAST-01 CORS preflight caching corrective
 the three confirmed infrastructure blockers (`LUM-I88` hosted-build fallback
 classification, `LUM-I89` explicit validated MongoDB executable contract, and
 `LUM-I90` Phase 1 backend identity reconciliation) without application changes.
+P2-H-B-C4 adds the outstanding supplementary integration coverage for
+`LUM-I87`: S8-A/B/C/D rapid-interaction diagnostics, S7 operation-identity
+evidence, cross-booking invariants, keyboard interaction verification,
+direct-CORS matrix + browser preflight reuse, active TRF Bar-chart runtime
+verification, and the eight remaining PDF export surfaces. The accepted 12
+browser groups remain byte-for-byte in intent (113 checks); the 17 new scenarios
+and 136 checks are counted separately.
 
 The P1 Admin harness, fixture and outbound guard under
 `tests/integration/p1-admin-browser/` remain unchanged; in P2-H-B-C3 the P1
 runner was narrowly reconciled for the verified backend baseline and the shared
 MongoDB contract (the directory still contains exactly five files, and its
-protected hashes were updated in `P1_INTEGRATION_HASHES`).
+protected hashes were updated in `P1_INTEGRATION_HASHES`). P2-H-B-C4 does not
+change any P1 file.
 
 ## Approved repository layout and revisions
 
@@ -43,12 +51,21 @@ protected hashes were updated in `P1_INTEGRATION_HASHES`).
 | Frozen reference | `Luminedge_Booking_Frontend_Production` | `cfae255e2e7f128f5aa7fbd29514e617e13ba020` |
 
 `682dc30` is the committed P2-H-A baseline. Authorised corrective descendants
-may touch **only** the integration infrastructure paths
+may touch **only** the exact integration infrastructure paths
 `tests/integration/p2-h/run.cjs`, `tests/integration/p2-h/README.md`,
+`tests/integration/p2-h/fixture.cjs`, `tests/integration/p2-h/verify-p2h-browser.js`,
+`tests/integration/p2-h/verify-p2h-services.cjs`,
 `tests/integration/p1-admin-browser/run.cjs` and
 `tests/integration/p1-admin-browser/README.md`; the gate accepts that state as
 `committed-corrective`. It does not hardcode a future corrective SHA, so it
-does not become stale when this file is committed.
+does not become stale when this file is committed. The directory inventory is
+checked separately (exactly six P2-H files and five P1 files); any extra file is
+rejected. The reviewed bytes of `fixture.cjs`, `fault-proxy.cjs`,
+`verify-p2h-browser.js` and `verify-p2h-services.cjs` are pinned in
+`P2H_IMMUTABLE_HASHES`; P2-H-B-C4 updated only the three authorised files
+(`fixture.cjs`, `verify-p2h-browser.js`, `verify-p2h-services.cjs`), while
+`fault-proxy.cjs` and all P1 files kept their C3 hashes. Tampering with any
+pinned artifact is rejected even inside an authorised directory.
 
 The backend gate requires the exact verified SHA `5f5bfbb` (the P3-FAST-01
 CORS preflight caching corrective; parent `d86f5b9`, modifying only `app.js`
@@ -95,16 +112,19 @@ node tests/integration/p2-h/run.cjs --mode orchestrate-self-test
 # focused hosted-origin and MongoDB-contract self-tests (MONGOD_BIN required)
 node tests/integration/p2-h/run.cjs --mode infra-self-test
 
+# controlled negative validators: PDF, invariants, idempotency, chart, coverage
+node tests/integration/p2-h/run.cjs --mode supplementary-self-test
+
 # guarded disposable MongoDB startup, primary probe and cleanup proof
 node tests/integration/p2-h/run.cjs --mode mongo-runtime-self-test
 
 # disposable replica set + fixture A/B + fingerprint equality (+ services)
 node tests/integration/p2-h/run.cjs --mode fixture
 
-# reconstructed service probes only (no browser), including the optimizer
+# reconstructed service probes only (no browser), including direct CORS + optimizer
 node tests/integration/p2-h/run.cjs --mode services
 
-# two independent full browser runs (S1-S10, A1-A2)
+# two independent full browser runs (accepted 12 groups + C4 supplementary group)
 node tests/integration/p2-h/run.cjs --mode browser
 
 # Stage A: preflight + syntax + proxy self-test + copies + npm ci + build +
@@ -119,11 +139,22 @@ node tests/integration/p2-h/run.cjs --mode all
 scenarios marked `smoke` in the harness (S4, S9, A1). Final acceptance must not
 use `P2H_SCENARIOS` to omit a required scenario.
 
-Each browser pass uses **two fresh Edge sessions** over the same backend,
-frontend and fixture: `S1-S9` and `S10,A1,A2`. This avoids cumulative renderer
-pressure in a long single session; every scenario still executes and both
-sessions are required for a pass. The harness waits for the CDP
-`Page.loadEventFired` event rather than polling during a document swap.
+Each browser pass uses fresh Edge sessions over the same backend, frontend and
+fixture: the accepted groups `S1-S9`, `S10,A1,A2` and the C4 supplementary group
+(`CORSB`, `S8A-D`, `S7X`, `INV`, `KBD`, `TRFB`, `PDF1-PDF8`). Every accepted
+assertion still executes in the original two groups; the supplementary group
+has its own fresh profile (and `CORSB` runs first, before any API call) so
+preflight-cache observations start from an isolated browser context. The
+harness waits for the CDP `Page.loadEventFired` event rather than polling during
+a document swap.
+
+The C4 scenarios deliberately use the real isolated Express backend through the
+fault proxy, real CDP mouse/keyboard input and genuine browser downloads. PDF
+verification combines structure, page count, extracted content text (for jsPDF
+table exports) and rasterized image non-white coverage (for the html2canvas
+FinalTRFPage export); it does not claim OCR or text extraction for raster pages.
+All cross-booking/invariants/idempotency evidence uses sanitized ledger rows
+(hashed keys and payload hashes only).
 
 For fast iteration on an already built copy:
 
@@ -158,8 +189,8 @@ never accepts an arbitrary descendant merely because it shares an ancestor.
 | State | Condition | Final acceptance |
 |---|---|---|
 | `baseline` | `HEAD == 682dc30`, worktree and index clean | yes |
-| `candidate` | index clean, no untracked files; committed changes since `682dc30` (if any) and all unstaged changes are limited to the four authorised P1/P2-H runner and README paths | **no** — `--mode all` refuses |
-| `committed-corrective` | `HEAD` descends from `682dc30`, clean, and every path touched by `682dc30..HEAD` is one of the four authorised P1/P2-H runner/README paths | yes |
+| `candidate` | index clean, no untracked files; committed changes since `682dc30` (if any) and all unstaged changes are limited to the exact authorised P1/P2-H paths listed above; pinned artifact hashes must match the reviewed bytes | **no** — `--mode all` refuses |
+| `committed-corrective` | `HEAD` descends from `682dc30`, clean, and every path touched by `682dc30..HEAD` is one of the exact authorised P1/P2-H paths | yes |
 
 `candidate` covers both review of the first corrective on the `682dc30`
 baseline and an uncommitted successor corrective on top of an already committed
@@ -309,6 +340,16 @@ backend, so the backend's own CORS is exercised.
 | A7 | 478 frontend / 395 backend regressions | run by explicit file list (P2-H-B) |
 | A7b | committed P1 harness, unchanged, one fresh run | 36 scenarios |
 | A8 | fresh tsc/lint/local build/hosted build | P2-H-B |
+| CORSB | browser cross-origin preflight reuse (fresh profile), 1 OPTIONS per repeated GET/PATCH, 200/200/409 replay/conflict, auth 401, one mutation | proxy ledger + DB/credits/capacity |
+| S8A | synchronous DOM event burst (5 dispatches) -> 5 same-key PATCH attempts, one committed effect | backend idempotency/CAS evidence |
+| S8B | rapid real CDP mouse clicks on in-flight confirmation -> one request/mutation | CDP input + ledger |
+| S8C | mixed Space/Enter/mouse activation -> one request/mutation | CDP input + ledger |
+| S8D | repeated submission during delayed pending request -> one request/mutation, controls disabled | delay rule + DOM/ledger |
+| S7X | lost response reconcile/retry, injected 503 retry, 409 key rotation, distinct operations; sanitized ledger hashes | 17 checks |
+| INV | cross-booking invariants across success, rejection, duplicate, uncertain recovery; all bookings/schedules/users compared | 11 checks, `evaluateBusinessInvariants` |
+| KBD | Tab focus + focus-visible, Enter/Space card activation, confirmation disabled/enabled, pending and uncertain controls | real CDP keyboard/mouse |
+| TRFB | FinalTRFPage active Bar chart data `[7,7.5,6.5,7,7]`; `/dashboard/trf` PDF-only runtime path | canvas pixels + React chart props |
+| PDF1-PDF8 | remaining eight PDF surfaces (admin/BDM/Teacher home/detail/TRF + FinalTRFPage) | structure, text or raster non-white coverage, synthetic-content checks |
 
 ## Required evidence per scenario
 
@@ -349,8 +390,8 @@ Only authorised test-infrastructure defects are fixed.
 | `frontend-suites` | 17 permanent suites, `node --test --test-reporter=tap` | 14 |
 | `frontend-suites-serial` | same list with `--test-concurrency=1` | 14 |
 | `backend-suites` | 17 suites against the disposable replica set | 14 |
-| `services-optimizer` | 79 reconstructed service checks **plus** 14 controlled optimizer checks over a synthetic-transport `next start` | 13 |
-| `browser` | two independent S1–S10/A1–A2 runs | 12 |
+| `services-optimizer` | 79 reconstructed service checks **plus** 14 controlled optimizer checks over a synthetic-transport `next start` (legacy baseline 93) **plus** 12 direct CORS checks | 13 |
+| `browser` | two independent runs: accepted 12 groups (113 checks unchanged) + C4 supplementary group (17 scenarios / 136 checks) with mandatory coverage enforcement | 12 |
 | `p1-admin` | committed P1 Admin runner (reconciled backend identity/Mongo contract; 36/36 × 2) | 14 |
 | `artifact-integrity` | re-runs the lifecycle gate with the reviewed runner hash pinned | 14 |
 
@@ -364,21 +405,34 @@ The optimizer is only executed with the controlled synthetic transport
 `--frontend-origin` alone would let the real optimizer fetch a remote image, so
 the runner never does that.
 
-### Coverage this manifest does **not** provide
+### Coverage now integrated by P2-H-B-C4
 
-`--mode all` is the complete **executable** manifest, not yet the complete P2-H
-acceptance manifest. These remain separate mandatory work items and must never
-be inferred from a green `--mode all`:
+The C4 supplementary scenarios are part of the `browser` stage (and direct CORS
+is part of the `services-optimizer` stage); there is no undocumented manual
+step. Remaining boundaries must still be respected:
 
-- rapid-submission cases A (synchronous DOM events), B (rapid CDP mouse),
-  C (mixed mouse/keyboard) and the existing D;
-- S7 operation-identity and retry analysis with runtime evidence;
-- cross-booking reset and capacity invariants for every affected booking;
-- Enter/Space course-card activation evidence;
-- direct backend CORS behaviour (the proxy forwards real preflights, but the
-  dedicated direct-CORS probe is not part of the orchestrator);
-- TRF Bar-chart runtime rendering;
-- the eight PDF export surfaces not covered by the representative A2 run.
+- **TRF Bar chart:** `src/components/FinalTRFPage.tsx` (rendered by
+  `/admin/finaltrf?userId=...&scheduleId=...`) is the active Bar-chart consumer
+  and is validated at runtime (canvas pixels + labels/data/colours). The
+  `/dashboard/trf` page imports `Bar`/registers ChartJS but renders a PDF-only
+  view with no `<Bar>` element; its applicable runtime path is verified as
+  such (no invented chart).
+- **FinalTRFPage PDF** is a rasterized html2canvas/jsPDF export: correctness is
+  established from synthetic DOM data + two embedded page images with
+  non-white coverage, not from OCR text extraction.
+- **`LUM-I91` remains open (High, inherited):** the supplementary PDF checks
+  prove export correctness for the synthetic tested dataset only. They do not
+  establish complete export for schedules above 500 bookings and do not change
+  the existing 500-record retrieval cap.
+- **Controlled negatives:** `--mode supplementary-self-test` (25 cases) proves
+  the validators reject invalid/empty PDFs, forbidden content, blank raster
+  pages, duplicate mutation evidence, missing idempotency hashes, credit/
+  capacity drift, wrong chart mapping, missing mandatory scenarios and accepted
+  assertion-baseline drift. No canonical application file is corrupted.
+- Browser-level CORS reuse is verified in a fresh Edge profile; direct CORS
+  matrix checks run against the real isolated Express backend in `services`.
+- Full committed `--mode all` acceptance remains a separate step after commit;
+  this README does not claim committed acceptance from a candidate run.
 
 ## P2-H-A versus P2-H-B
 
@@ -388,9 +442,12 @@ be inferred from a green `--mode all`:
 - **P2-H-B** is the complete manifest: two independent browser runs, A1–A3/A6
   in both where appropriate, A4/A5/A6 once, A7 frontend (normal + serial) and
   backend, A7b, A8 both builds, and final artifact/cleanup verification.
-- **P2-H-B-C1** (this corrective) repairs the stale lifecycle gate and the
-  orchestration/optimizer coverage. It does not itself accept P2-H: the
-  remaining diagnostics above still need to be executed and reviewed.
+- **P2-H-B-C1** repaired the stale lifecycle gate and the
+  orchestration/optimizer coverage. **P2-H-B-C3** resolved `LUM-I88`/`I89`/`I90`.
+  **P2-H-B-C4** adds the remaining supplementary coverage for `LUM-I87` (S8
+  A-D, S7X, INV, KBD, CORSB + direct CORS matrix, TRFB, PDF1-8) and is locally
+  verified as an uncommitted candidate. Acceptance still requires developer
+  commit and the full committed `--mode all` run.
 
 ## Known limitations
 
@@ -402,8 +459,14 @@ be inferred from a green `--mode all`:
   without `--frontend-origin` reports `NOT EXECUTED` rather than claiming it.
 - A `candidate` worktree is reviewable but is not final acceptance; only a
   clean `baseline` or `committed-corrective` state may run `--mode all`.
-- The remaining diagnostics listed under the acceptance manifest are not yet
-  implemented in the harness and must be executed separately.
+- C4 supplementary coverage is implemented and executed as a candidate; the
+  accepted 12 groups keep 113 checks while the new 17 scenarios add 136 checks
+  reported separately.
+- C4 PDF content validation extracts text for jsPDF exports and checks embedded
+  raster non-white coverage for the html2canvas FinalTRF export; it does not
+  perform OCR.
+- `LUM-I91` (TRF >500 truncation) remains open and untouched; no test here
+  claims all-record export completeness above the synthetic dataset.
 - Local evidence is never staging or deployment evidence (`LUM-I49`,
   `LUM-I39`).
 - `LUM-I29` remains open; no dependency change is authorised here.

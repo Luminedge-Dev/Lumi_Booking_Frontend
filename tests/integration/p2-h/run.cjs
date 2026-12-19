@@ -12,12 +12,15 @@
  *                               install + build + fixture A/B + services + one smoke run
  *   --mode all                  the complete executable P2-H-B manifest (tsc, lint,
  *                               local + hosted builds, frontend normal/serial, backend,
- *                               fixture, services + optimizer, browser A/B, P1 Admin,
- *                               artifact integrity). Final acceptance only: refuses a
- *                               dirty or candidate worktree.
+ *                               fixture, services + optimizer + direct CORS, browser
+ *                               accepted + supplementary runs A/B, P1 Admin, artifact
+ *                               integrity). Final acceptance only: refuses a dirty or
+ *                               candidate worktree.
  *   --mode gate-self-test       pure, read-only lifecycle-gate predicate simulations
  *   --mode orchestrate-self-test pure stage-accounting / failure-propagation self-test
  *   --mode infra-self-test      focused hosted-origin and MongoDB-contract self-tests
+ *   --mode supplementary-self-test  controlled negative validators (PDF, invariants,
+ *                               idempotency evidence, chart mapping, scenario coverage)
  *   --mode mongo-runtime-self-test  guarded disposable MongoDB startup/primary/cleanup proof
  *
  * Entry-gate lifecycle (P2-H-B-C1/C2/C3, LUM-I86/LUM-I88/I89/I90):
@@ -43,6 +46,7 @@ const fs = require("node:fs");
 const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
+const zlib = require("node:zlib");
 const { spawn, spawnSync } = require("node:child_process");
 const { createFaultProxy } = require("./fault-proxy.cjs");
 
@@ -103,16 +107,43 @@ const CORRECTIVE_PATHS = Object.freeze([
   "tests/integration/p1-admin-browser/README.md",
   "tests/integration/p1-admin-browser/run.cjs",
   "tests/integration/p2-h/README.md",
+  "tests/integration/p2-h/fixture.cjs",
   "tests/integration/p2-h/run.cjs",
+  "tests/integration/p2-h/verify-p2h-browser.js",
+  "tests/integration/p2-h/verify-p2h-services.cjs",
 ]);
 
-/* Immutable P2-H artifacts: the corrective never touches these four. */
+/* P2-H reviewed protected artifacts. Any authorised C4 change to the fixture
+ * or harnesses updates the exact reviewed bytes here; modification outside
+ * that review is rejected by the lifecycle gate. run.cjs/README remain the
+ * candidate-review pair (runner hash pinned via --expect-runner-sha). */
 const P2H_IMMUTABLE_HASHES = Object.freeze({
-  "fixture.cjs": "316712C09650BE08E523FDE30ACE416B6C4890C8E66658C38E144CC7F982AAFB",
+  "fixture.cjs": "7CC521CE0FFEFB3987C6F2FDD4ECBC862376ACB146881C23DEF2E407499C23E9",
   "fault-proxy.cjs": "76456A6AA52B4180A45520FD3751B850CF3A045CF4A4AA6A03737CA1F76292DD",
-  "verify-p2h-browser.js": "3DD1D8AD85FF8AB035562B347E6B050DD3E6E94D795609BA118C153FD7CF8D27",
-  "verify-p2h-services.cjs": "BD56F39AF8E03B9032BD0B708E166B6A6464DDF339FFE7F978D8084E5D53F330",
+  "verify-p2h-browser.js": "B56A83EAB76A8232904B2F517514244C668035745D67E7F4940BCA3356A03B58",
+  "verify-p2h-services.cjs": "1860B8DF86F75BE824A3CABFB20582D32D98754D122CB076A5E8E45267A7CDE0",
 });
+
+/* Browser scenario identity baseline (P2-H-B 12 accepted groups / 113 checks)
+ * preserved verbatim; C4 supplementary scenarios are counted separately. */
+const ACCEPTED_SCENARIO_IDS = Object.freeze([
+  "S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9", "S10", "A1", "A2",
+]);
+const SUPPLEMENTARY_SCENARIO_IDS = Object.freeze([
+  "CORSB",
+  "S8A", "S8B", "S8C", "S8D",
+  "S7X",
+  "INV",
+  "KBD",
+  "TRFB",
+  "PDF1", "PDF2", "PDF3", "PDF4", "PDF5", "PDF6", "PDF7", "PDF8",
+]);
+const MANDATORY_SCENARIO_IDS = Object.freeze([
+  ...ACCEPTED_SCENARIO_IDS,
+  ...SUPPLEMENTARY_SCENARIO_IDS,
+]);
+const ACCEPTED_BROWSER_CHECKS = 113;
+const BASELINE_SERVICE_CHECKS = 93;
 
 const P1_INTEGRATION_HASHES = Object.freeze({
   "verify-p1g-browser.js": "7946EC8AFB03DF326DF0CE4050AC1BBA2B674FACF6FB48EEC3A9583889B4DA6B",
@@ -1226,12 +1257,16 @@ async function runBrowserOnce({ root, runKey, backendCopy, frontendCopy, fixture
 
     // A long single Edge session can accumulate renderer pressure. Each pass
     // uses fresh browser sessions over the same backend/frontend/database; the
-    // scenario assertions are unchanged and every scenario still executes.
+    // accepted groups and the C4 supplementary group each get a fresh profile.
     const groups = process.env.P2H_SCENARIOS
       ? [process.env.P2H_SCENARIOS]
       : phase === "smoke"
       ? ["S4,S9,A1"]
-      : ["S1,S2,S3,S4,S5,S6,S7,S8,S9", "S10,A1,A2"];
+      : [
+          "S1,S2,S3,S4,S5,S6,S7,S8,S9",
+          "S10,A1,A2",
+          SUPPLEMENTARY_SCENARIO_IDS.join(","),
+        ];
 
     const sessions = [];
     for (let index = 0; index < groups.length; index += 1) {
@@ -1302,11 +1337,14 @@ async function runBrowserOnce({ root, runKey, backendCopy, frontendCopy, fixture
       }
     }
 
+    const fullPass = phase === "all" && !process.env.P2H_SCENARIOS;
     const allScenarios = sessions.flatMap((s) => (s.report && s.report.scenarios) || []);
     const scenarios = allScenarios.filter((s) => s.status !== "NOT RUN");
     const expectedIds = process.env.P2H_SCENARIOS
       ? process.env.P2H_SCENARIOS.split(",")
-      : ["S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9", "S10", "A1", "A2"];
+      : fullPass
+      ? [...MANDATORY_SCENARIO_IDS]
+      : [...ACCEPTED_SCENARIO_IDS];
     const executedIds = new Set(scenarios.map((s) => s.id));
     const notRun = expectedIds.filter((id) => !executedIds.has(id)).length;
     const runtime = sessions.reduce(
@@ -1323,8 +1361,13 @@ async function runBrowserOnce({ root, runKey, backendCopy, frontendCopy, fixture
     );
     const executed = scenarios.filter((s) => s.status !== "NOT RUN");
     const failed = executed.filter((s) => s.status !== "PASS");
+    const coverage = summariseBrowserReport({
+      scenarios: executed,
+      expectedIds,
+      enforceAcceptedBaseline: fullPass,
+    });
     const report = {
-      ok: failed.length === 0 && executed.length > 0,
+      ok: failed.length === 0 && executed.length > 0 && (!fullPass || coverage.ok),
       phase,
       frontendOrigin: `http://localhost:${frontPort}`,
       apiOrigin: proxyOrigin,
@@ -1333,6 +1376,11 @@ async function runBrowserOnce({ root, runKey, backendCopy, frontendCopy, fixture
       passed: executed.length - failed.length,
       failed: failed.length,
       notRun,
+      acceptedScenarios: coverage.acceptedScenarios,
+      acceptedChecks: coverage.acceptedChecks,
+      supplementaryScenarios: coverage.supplementaryScenarios,
+      supplementaryChecks: coverage.supplementaryChecks,
+      coverageFailures: coverage.failures,
       sessions: sessions.map((s) => ({ group: s.group, code: s.code, ok: s.report && s.report.ok })),
       runtime,
       scenarios,
@@ -1461,6 +1509,559 @@ async function runStages(stages) {
 function combineExit(stageResult, cleanupOk) {
   if (!cleanupOk) return 20;
   return stageResult.exitCode;
+}
+
+/* ------------------------------------------------------------------ */
+/* C4 supplementary verification validators (pure / self-testable)     */
+/* ------------------------------------------------------------------ */
+
+function normalisePdfText(value) {
+  return String(value || "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function decodePdfLiteral(raw) {
+  const body = String(raw).slice(1, -1);
+  return body.replace(/\\([nrtbf()\\]|[0-7]{1,3}|\r?\n|\r)/g, (_match, code) => {
+    switch (code) {
+      case "n":
+        return "\n";
+      case "r":
+        return "\r";
+      case "t":
+        return "\t";
+      case "b":
+        return "\b";
+      case "f":
+        return "\f";
+      case "(":
+        return "(";
+      case ")":
+        return ")";
+      case "\\":
+        return "\\";
+      case "\n":
+      case "\r":
+      case "\r\n":
+        return "";
+      default:
+        return String.fromCharCode(parseInt(code, 8) & 0xff);
+    }
+  });
+}
+
+function extractPdfStringLiterals(source) {
+  const text = String(source || "");
+  const out = [];
+  const literal = /\((?:\\.|\r?\n|[^\\()])*\)/g;
+  for (const match of text.matchAll(literal)) {
+    const decoded = decodePdfLiteral(match[0]);
+    if (decoded && /[\x20-\x7e]/.test(decoded)) out.push(decoded);
+  }
+  const hex = /<([0-9A-Fa-f\s]{4,})>/g;
+  for (const match of text.matchAll(hex)) {
+    const cleaned = match[1].replace(/\s+/g, "");
+    if (cleaned.length % 2 !== 0) continue;
+    let decoded = "";
+    for (let i = 0; i < cleaned.length; i += 2) {
+      const byte = parseInt(cleaned.slice(i, i + 2), 16);
+      if (byte >= 0x20 && byte <= 0x7e) decoded += String.fromCharCode(byte);
+    }
+    if (decoded.length >= 2) out.push(decoded);
+  }
+  return out;
+}
+
+function paethPredictor(left, up, upLeft) {
+  const p = left + up - upLeft;
+  const pa = Math.abs(p - left);
+  const pb = Math.abs(p - up);
+  const pc = Math.abs(p - upLeft);
+  if (pa <= pb && pa <= pc) return left;
+  if (pb <= pc) return up;
+  return upLeft;
+}
+
+function applyPngPredictor(data, columns, colors, bitsPerComponent = 8) {
+  const bpp = Math.max(1, Math.ceil((colors * bitsPerComponent) / 8));
+  const rowBytes = Math.ceil((columns * colors * bitsPerComponent) / 8);
+  if (!columns || rowBytes <= 0) return null;
+  if (data.length % (rowBytes + 1) !== 0) return null;
+  const rows = data.length / (rowBytes + 1);
+  const out = Buffer.alloc(rows * rowBytes);
+  let previous = Buffer.alloc(rowBytes);
+  for (let row = 0; row < rows; row += 1) {
+    const filter = data[row * (rowBytes + 1)];
+    const source = data.subarray(row * (rowBytes + 1) + 1, (row + 1) * (rowBytes + 1));
+    const current = out.subarray(row * rowBytes, (row + 1) * rowBytes);
+    for (let i = 0; i < rowBytes; i += 1) {
+      const left = i >= bpp ? current[i - bpp] : 0;
+      const up = previous[i];
+      const upLeft = i >= bpp ? previous[i - bpp] : 0;
+      let value = source[i];
+      if (filter === 1) value += left;
+      else if (filter === 2) value += up;
+      else if (filter === 3) value += Math.floor((left + up) / 2);
+      else if (filter === 4) value += paethPredictor(left, up, upLeft);
+      current[i] = value & 0xff;
+    }
+    previous = current;
+  }
+  return out;
+}
+
+/**
+ * Minimal dependency-free PDF inspector: validates structure, counts pages,
+ * extracts literal/Flate content text and measures embedded raster (image)
+ * non-white coverage. It is intentionally targeted at jsPDF/html2canvas output
+ * and never claims OCR/text extraction for rasterized pages.
+ */
+function parsePdfInfo(buffer) {
+  const latin = buffer.toString("latin1");
+  const magic = buffer.slice(0, 5).toString("latin1") === "%PDF-";
+  const eof = /%%EOF\s*$/.test(latin.trim());
+  const pageMatches = latin.match(/\/Type\s*\/Page\b(?!s)/g) || [];
+  const pages = pageMatches.length;
+  const textParts = [];
+  const images = [];
+
+  const objRe = /(\d+)\s+(\d+)\s+obj\b/g;
+  let cursor = 0;
+  let guard = 0;
+  while (cursor < latin.length && guard < 50000) {
+    guard += 1;
+    objRe.lastIndex = cursor;
+    const header = objRe.exec(latin);
+    if (!header) break;
+    const dictStart = header.index + header[0].length;
+    const streamPos = latin.indexOf("stream", dictStart);
+    let endobjPos = latin.indexOf("endobj", dictStart);
+    if (endobjPos === -1) endobjPos = latin.length;
+    let dictEnd = endobjPos;
+    let rawStream = null;
+    let hasStream = false;
+    if (streamPos !== -1 && streamPos < endobjPos) {
+      const dict = latin.slice(dictStart, streamPos);
+      let streamStart = streamPos + 6;
+      if (latin[streamStart] === "\r") streamStart += 1;
+      if (latin[streamStart] === "\n") streamStart += 1;
+      const lenMatch = /\/Length\s+(\d+)\b(?!\s+\d+\s+R)/.exec(dict);
+      let streamEnd;
+      if (lenMatch) streamEnd = streamStart + Number(lenMatch[1]);
+      else {
+        streamEnd = latin.indexOf("endstream", streamStart);
+        if (streamEnd === -1) streamEnd = endobjPos;
+      }
+      streamEnd = Math.max(streamStart, Math.min(streamEnd, buffer.length));
+      rawStream = buffer.subarray(streamStart, streamEnd);
+      hasStream = true;
+      dictEnd = streamPos;
+      const afterEnd = latin.indexOf("endobj", streamEnd);
+      endobjPos = afterEnd === -1 ? latin.length : afterEnd;
+    }
+    const dict = latin.slice(dictStart, dictEnd);
+    const isImage = /\/Subtype\s*\/Image\b/.test(dict);
+    const isFlate = /\/Filter\s*[^\n]*FlateDecode/i.test(dict);
+    const isUnsupportedImageFilter = /\/Filter\s*[^\n]*(?:DCTDecode|JPXDecode|CCITTFaxDecode|LZWDecode|RunLengthDecode)/i.test(
+      dict
+    );
+    let decoded = null;
+    if (hasStream && isFlate) {
+      try {
+        decoded = zlib.inflateSync(rawStream);
+      } catch {
+        try {
+          decoded = zlib.inflateSync(rawStream.subarray(0, Math.max(0, rawStream.length - 1)));
+        } catch {
+          decoded = null;
+        }
+      }
+    } else if (hasStream && !isImage && !isUnsupportedImageFilter) {
+      decoded = rawStream;
+    }
+    if (isImage) {
+      const width = Number((/\/Width\s+(\d+)/.exec(dict) || [])[1] || 0);
+      const height = Number((/\/Height\s+(\d+)/.exec(dict) || [])[1] || 0);
+      const bits = Number((/\/BitsPerComponent\s+(\d+)/.exec(dict) || [])[1] || 8);
+      let channels = null;
+      if (/\/ColorSpace\s*\/DeviceGray/.test(dict)) channels = 1;
+      else if (/\/ColorSpace\s*\/DeviceCMYK/.test(dict)) channels = 4;
+      else if (/\/ColorSpace\s*\/(?:DeviceRGB|ICCBased)/.test(dict)) channels = 3;
+      let nonWhiteFraction = null;
+      let decodedBytes = null;
+      if (decoded && width > 0 && height > 0) {
+        const parms = /\/DecodeParms\s*<<([^>]*)>>/.exec(dict);
+        if (parms && /\/Predictor\s+(\d+)/.test(parms[1])) {
+          const predictor = Number((/\/Predictor\s+(\d+)/.exec(parms[1]) || [])[1] || 1);
+          const colors = Number((/\/Colors\s+(\d+)/.exec(parms[1]) || [])[1] || channels || 3);
+          const columns = Number((/\/Columns\s+(\d+)/.exec(parms[1]) || [])[1] || width);
+          const parmBits = Number((/\/BitsPerComponent\s+(\d+)/.exec(parms[1]) || [])[1] || bits);
+          if (predictor >= 10 && predictor <= 15) {
+            const predicted = applyPngPredictor(decoded, columns, colors, parmBits);
+            if (predicted) decoded = predicted;
+          }
+        }
+      }
+      if (decoded && width > 0 && height > 0 && bits === 8) {
+        decodedBytes = decoded.length;
+        const candidates = channels ? [channels] : [3, 4, 1];
+        for (const candidate of candidates) {
+          if (decoded.length < width * height * candidate) continue;
+          channels = candidate;
+          break;
+        }
+        if (channels && decoded.length >= width * height * channels) {
+          const total = width * height;
+          let nonWhite = 0;
+          for (let pixel = 0; pixel < total; pixel += 1) {
+            const offset = pixel * channels;
+            let ink = false;
+            if (channels === 1) ink = decoded[offset] < 245;
+            else if (channels === 3) {
+              ink =
+                decoded[offset] < 245 ||
+                decoded[offset + 1] < 245 ||
+                decoded[offset + 2] < 245;
+            } else {
+              ink =
+                decoded[offset] < 245 ||
+                decoded[offset + 1] < 245 ||
+                decoded[offset + 2] < 245 ||
+                decoded[offset + 3] < 245;
+            }
+            if (ink) nonWhite += 1;
+          }
+          nonWhiteFraction = nonWhite / total;
+        }
+      }
+      images.push({
+        width,
+        height,
+        bits,
+        filter: (/\/(?:Filter)\s*(\[[^\]]*\]|\/[A-Za-z0-9]+)/.exec(dict) || [])[1] || null,
+        streamBytes: rawStream ? rawStream.length : 0,
+        decodedBytes,
+        nonWhiteFraction,
+      });
+    } else if (decoded && decoded.length > 0 && decoded.length < 8 * 1024 * 1024) {
+      const strings = extractPdfStringLiterals(decoded.toString("latin1"));
+      if (strings.length) textParts.push(...strings);
+    }
+    cursor = endobjPos === -1 ? latin.length : endobjPos + 6;
+  }
+
+  const imageFractions = images
+    .map((image) => image.nonWhiteFraction)
+    .filter((value) => typeof value === "number");
+  return {
+    bytes: buffer.length,
+    magic,
+    eof,
+    pages,
+    text: normalisePdfText(textParts.join(" ")),
+    images: images.length,
+    imageDetails: images,
+    imageMaxNonWhiteFraction: imageFractions.length ? Math.max(...imageFractions) : null,
+  };
+}
+
+function analyzePdfFile(file) {
+  return parsePdfInfo(fs.readFileSync(file));
+}
+
+function evaluatePdfExpectations(info, expectations = {}) {
+  const failures = [];
+  const report = info || {};
+  if (!report.magic) failures.push("missing %PDF- magic");
+  if (!report.eof) failures.push("missing %%EOF");
+  if (!(Number(report.bytes) > (expectations.minBytes || 0))) {
+    failures.push(`bytes ${report.bytes} <= ${expectations.minBytes || 0}`);
+  }
+  if (!(Number(report.pages) >= (expectations.minPages || 1))) {
+    failures.push(`pages ${report.pages} < ${expectations.minPages || 1}`);
+  }
+  const text = normalisePdfText(report.text).toLowerCase();
+  if (expectations.requireExtractableText && !text) failures.push("no extractable PDF text");
+  for (const expected of expectations.expectedTexts || []) {
+    if (!text.includes(normalisePdfText(expected).toLowerCase())) {
+      failures.push(`missing expected text "${expected}"`);
+    }
+  }
+  for (const forbidden of expectations.forbiddenTexts || []) {
+    if (text.includes(normalisePdfText(forbidden).toLowerCase())) {
+      failures.push(`unauthorised text "${forbidden}"`);
+    }
+  }
+  if (expectations.minImages !== undefined && !(Number(report.images) >= expectations.minImages)) {
+    failures.push(`images ${report.images} < ${expectations.minImages}`);
+  }
+  if (expectations.minNonWhiteFraction !== undefined) {
+    const fraction = report.imageMaxNonWhiteFraction;
+    if (typeof fraction !== "number" || fraction < expectations.minNonWhiteFraction) {
+      failures.push(
+        `raster non-white coverage ${fraction} < ${expectations.minNonWhiteFraction}`
+      );
+    }
+  }
+  if (expectations.minEveryImageNonWhiteFraction !== undefined) {
+    const details = Array.isArray(report.imageDetails) ? report.imageDetails : [];
+    if (details.length === 0) failures.push("no embedded raster image to verify");
+    details.forEach((image, index) => {
+      const fraction = image && image.nonWhiteFraction;
+      if (
+        typeof fraction !== "number" ||
+        fraction < expectations.minEveryImageNonWhiteFraction
+      ) {
+        failures.push(
+          `raster image ${index + 1} non-white coverage ${fraction} < ${expectations.minEveryImageNonWhiteFraction}`
+        );
+      }
+    });
+  }
+  return { ok: failures.length === 0, failures };
+}
+
+function canonicalJson(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
+}
+
+function evaluateBusinessInvariants({
+  before,
+  after,
+  changedBookingIds = [],
+  changedSlots = [],
+  allowedActivityUserIds = [],
+} = {}) {
+  const failures = [];
+  if (!before || !after) {
+    return { ok: false, failures: ["before/after snapshot missing"] };
+  }
+  const changedBookings = new Set(changedBookingIds);
+  const allowedActivity = new Set(allowedActivityUserIds);
+  const beforeBookingIds = Object.keys(before.bookings || {}).sort();
+  const afterBookingIds = Object.keys(after.bookings || {}).sort();
+  if (canonicalJson(beforeBookingIds) !== canonicalJson(afterBookingIds)) {
+    failures.push("booking document set changed");
+  }
+  for (const id of beforeBookingIds) {
+    const b = before.bookings[id];
+    const a = after.bookings[id];
+    if (!a) continue;
+    const same = canonicalJson(b) === canonicalJson(a);
+    if (!changedBookings.has(id) && !same) {
+      failures.push(`unrelated booking changed: ${id}`);
+    }
+    if (changedBookings.has(id) && same) {
+      failures.push(`expected changed booking did not change: ${id}`);
+    }
+  }
+
+  const beforeScheduleIds = Object.keys(before.schedules || {}).sort();
+  const afterScheduleIds = Object.keys(after.schedules || {}).sort();
+  if (canonicalJson(beforeScheduleIds) !== canonicalJson(afterScheduleIds)) {
+    failures.push("schedule document set changed");
+  }
+  const slotSpecs = new Map(
+    changedSlots.map((slot) => [`${slot.scheduleId}:${slot.slotId}`, slot])
+  );
+  for (const scheduleId of beforeScheduleIds) {
+    const b = before.schedules[scheduleId];
+    const a = after.schedules[scheduleId];
+    if (!a) continue;
+    if (b.status !== a.status || b.startDate !== a.startDate) {
+      failures.push(`schedule metadata changed: ${scheduleId}`);
+    }
+    const bSeats = b.seats || {};
+    const aSeats = a.seats || {};
+    const slotIds = [...new Set([...Object.keys(bSeats), ...Object.keys(aSeats)])].sort();
+    for (const slotId of slotIds) {
+      const key = `${scheduleId}:${slotId}`;
+      const spec = slotSpecs.get(key);
+      if (!spec) {
+        if (bSeats[slotId] !== aSeats[slotId]) {
+          failures.push(`unexpected seat change: ${key} ${bSeats[slotId]} -> ${aSeats[slotId]}`);
+        }
+      } else {
+        if (spec.from !== undefined && bSeats[slotId] !== spec.from) {
+          failures.push(`slot baseline mismatch: ${key} expected ${spec.from}, got ${bSeats[slotId]}`);
+        }
+        if (spec.to !== undefined && aSeats[slotId] !== spec.to) {
+          failures.push(`slot result mismatch: ${key} expected ${spec.to}, got ${aSeats[slotId]}`);
+        }
+        slotSpecs.delete(key);
+      }
+    }
+  }
+  for (const leftover of slotSpecs.keys()) {
+    failures.push(`expected changed slot absent: ${leftover}`);
+  }
+
+  const beforeUserIds = Object.keys(before.users || {}).sort();
+  const afterUserIds = Object.keys(after.users || {}).sort();
+  if (canonicalJson(beforeUserIds) !== canonicalJson(afterUserIds)) {
+    failures.push("user document set changed");
+  }
+  for (const id of beforeUserIds) {
+    if (canonicalJson(before.users[id]) !== canonicalJson(after.users[id])) {
+      failures.push(`unrelated user business state changed: ${id}`);
+    }
+  }
+  const beforeActivity = before.activity || {};
+  const afterActivity = after.activity || {};
+  const activityIds = [...new Set([...Object.keys(beforeActivity), ...Object.keys(afterActivity)])].sort();
+  for (const id of activityIds) {
+    if (allowedActivity.has(id)) continue;
+    if (beforeActivity[id] !== afterActivity[id]) {
+      failures.push(`unrelated user activity changed: ${id}`);
+    }
+  }
+  return { ok: failures.length === 0, failures };
+}
+
+function validateIdempotencyEvidence({ attempts, committedMutations, expected = {} } = {}) {
+  const failures = [];
+  const rows = Array.isArray(attempts) ? attempts : [];
+  if (rows.length < (expected.attemptsMin || 1)) {
+    failures.push(`attempts ${rows.length} < ${expected.attemptsMin || 1}`);
+  }
+  const patches = rows.filter((row) => row && row.method === "PATCH");
+  if (patches.length === 0) failures.push("no PATCH attempts in ledger");
+  const keyHashes = [...new Set(patches.map((row) => row.idempotencyKeyHash).filter(Boolean))];
+  const bodyHashes = [...new Set(patches.map((row) => row.bodySha256).filter(Boolean))];
+  for (const row of patches) {
+    if (!row.idempotencyKeyHash) failures.push(`PATCH seq ${row.seq} missing hashed operation key`);
+    if (!row.bodySha256) failures.push(`PATCH seq ${row.seq} missing payload hash`);
+  }
+  if (expected.sameKey !== false && keyHashes.length !== 1) {
+    failures.push(`operation key hashes not uniform: ${keyHashes.length}`);
+  }
+  if (expected.sameBody !== false && bodyHashes.length !== 1) {
+    failures.push(`payload hashes not uniform: ${bodyHashes.length}`);
+  }
+  if (expected.keyHash && !keyHashes.includes(expected.keyHash)) {
+    failures.push(`expected key hash ${expected.keyHash} missing`);
+  }
+  if (expected.differentFromKeyHash && keyHashes.includes(expected.differentFromKeyHash)) {
+    failures.push(`operation reused previous key ${expected.differentFromKeyHash}`);
+  }
+  if (expected.distinctKeyHashes !== undefined && keyHashes.length < expected.distinctKeyHashes) {
+    failures.push(`distinct key hashes ${keyHashes.length} < ${expected.distinctKeyHashes}`);
+  }
+  if (expected.committedMutations !== undefined && committedMutations !== expected.committedMutations) {
+    failures.push(
+      `committed mutations ${committedMutations} != ${expected.committedMutations}`
+    );
+  }
+  return {
+    ok: failures.length === 0,
+    failures,
+    summary: {
+      attempts: rows.length,
+      patches: patches.length,
+      keyHashes,
+      bodyHashes,
+      committedMutations: committedMutations === undefined ? null : committedMutations,
+    },
+  };
+}
+
+function validateChartMapping(extracted, expected = {}) {
+  const failures = [];
+  const candidates = Array.isArray(extracted)
+    ? extracted.filter((entry) => entry && Array.isArray(entry.labels) && Array.isArray(entry.datasets))
+    : [];
+  if (!candidates.length) {
+    return { ok: false, failures: ["no chart data metadata extracted"], matched: null };
+  }
+  let matched = null;
+  for (const candidate of candidates) {
+    if (canonicalJson(candidate.labels) !== canonicalJson(expected.labels || [])) continue;
+    const dataset = candidate.datasets[0];
+    if (!dataset) {
+      failures.push("chart has no dataset");
+      continue;
+    }
+    const datasetFailures = [];
+    if (canonicalJson(dataset.data) !== canonicalJson(expected.data || [])) {
+      datasetFailures.push(
+        `chart data ${canonicalJson(dataset.data)} != ${canonicalJson(expected.data || [])}`
+      );
+    }
+    if (expected.label !== undefined && dataset.label !== expected.label) {
+      datasetFailures.push(`chart label ${dataset.label} != ${expected.label}`);
+    }
+    if (expected.backgroundColor !== undefined) {
+      if (canonicalJson(dataset.backgroundColor) !== canonicalJson(expected.backgroundColor)) {
+        datasetFailures.push("chart colours do not match expected palette");
+      }
+    }
+    if (!datasetFailures.length) {
+      matched = candidate;
+      return { ok: true, failures: [], matched };
+    }
+    failures.push(...datasetFailures);
+  }
+  if (!matched) {
+    const foundLabels = candidates.map((candidate) => candidate.labels).slice(0, 3);
+    failures.unshift(`chart labels ${canonicalJson(foundLabels)} != ${canonicalJson(expected.labels || [])}`);
+  }
+  return { ok: false, failures: [...new Set(failures)], matched: null };
+}
+
+function summariseBrowserReport({ scenarios, expectedIds = MANDATORY_SCENARIO_IDS, enforceAcceptedBaseline = true } = {}) {
+  const failures = [];
+  const executed = (Array.isArray(scenarios) ? scenarios : []).filter(
+    (scenario) => scenario && scenario.status !== "NOT RUN"
+  );
+  const byId = new Map();
+  for (const scenario of executed) {
+    if (!byId.has(scenario.id)) byId.set(scenario.id, scenario);
+  }
+  for (const id of expectedIds) {
+    const scenario = byId.get(id);
+    if (!scenario) failures.push(`missing mandatory scenario ${id}`);
+    else if (scenario.status !== "PASS") failures.push(`scenario ${id} status ${scenario.status}`);
+  }
+  const acceptedIds = new Set(ACCEPTED_SCENARIO_IDS);
+  const supplementaryIds = new Set(SUPPLEMENTARY_SCENARIO_IDS);
+  let acceptedScenarios = 0;
+  let acceptedChecks = 0;
+  let supplementaryScenarios = 0;
+  let supplementaryChecks = 0;
+  let unexpectedScenarios = 0;
+  for (const scenario of executed) {
+    const checks = Array.isArray(scenario.checks) ? scenario.checks.length : 0;
+    if (acceptedIds.has(scenario.id)) {
+      acceptedScenarios += 1;
+      acceptedChecks += checks;
+    } else if (supplementaryIds.has(scenario.id)) {
+      supplementaryScenarios += 1;
+      supplementaryChecks += checks;
+    } else {
+      unexpectedScenarios += 1;
+    }
+  }
+  if (unexpectedScenarios > 0) failures.push(`unexpected scenarios ${unexpectedScenarios}`);
+  if (enforceAcceptedBaseline) {
+    if (acceptedScenarios !== ACCEPTED_SCENARIO_IDS.length) {
+      failures.push(`accepted scenarios ${acceptedScenarios} != ${ACCEPTED_SCENARIO_IDS.length}`);
+    }
+    if (acceptedChecks !== ACCEPTED_BROWSER_CHECKS) {
+      failures.push(`accepted checks ${acceptedChecks} != ${ACCEPTED_BROWSER_CHECKS}`);
+    }
+  }
+  return {
+    ok: failures.length === 0,
+    failures,
+    acceptedScenarios,
+    acceptedChecks,
+    supplementaryScenarios,
+    supplementaryChecks,
+  };
 }
 
 function frontendSuiteList() {
@@ -1690,13 +2291,25 @@ async function stageServices(ctx) {
     });
     const report = services.report;
     if (!report) return { ok: false, exit: 13, detail: `services produced no report (exit ${services.code})` };
+    const cors = report.checks.filter((c) => /^CORS /.test(c.name));
+    const corsPassed = cors.filter((c) => c.ok).length;
+    const nonCors = report.checks.filter((c) => !/^CORS /.test(c.name));
+    const nonCorsPassed = nonCors.filter((c) => c.ok).length;
     const optimizer = report.checks.filter((c) => /^IMG /.test(c.name));
     const optimizerPassed = optimizer.filter((c) => c.ok).length;
-    const ok = services.code === 0 && report.failed === 0 && optimizer.length > 0 && optimizerPassed === optimizer.length;
+    const ok =
+      services.code === 0 &&
+      report.failed === 0 &&
+      nonCors.length === BASELINE_SERVICE_CHECKS &&
+      nonCorsPassed === nonCors.length &&
+      cors.length > 0 &&
+      corsPassed === cors.length &&
+      optimizer.length > 0 &&
+      optimizerPassed === optimizer.length;
     return {
       ok,
       exit: ok ? 0 : services.code || 13,
-      detail: `${report.passed}/${report.executed} service checks; optimizer ${optimizerPassed}/${optimizer.length}`,
+      detail: `baseline ${nonCorsPassed}/${nonCors.length} preserved; CORS ${corsPassed}/${cors.length}; optimizer ${optimizerPassed}/${optimizer.length}`,
     };
   } finally {
     await stopProcess(started.child, "optimizer frontend");
@@ -1733,13 +2346,22 @@ async function stageBrowser(ctx, { smoke = false } = {}) {
         passed: result.report.passed,
         failed: result.report.failed,
         notRun: result.report.notRun,
+        acceptedScenarios: result.report.acceptedScenarios,
+        acceptedChecks: result.report.acceptedChecks,
+        supplementaryScenarios: result.report.supplementaryScenarios,
+        supplementaryChecks: result.report.supplementaryChecks,
+        coverageFailures: result.report.coverageFailures,
       },
     });
     if (result.code !== 0) break;
   }
   const failed = completed.filter((r) => r.code !== 0);
   const detail = completed
-    .map((r) => `${r.key} ${r.report ? `${r.report.passed}/${r.report.executed}` : "no report"}`)
+    .map((r) =>
+      r.report
+        ? `${r.key} ${r.report.passed}/${r.report.executed} (accepted ${r.report.acceptedScenarios}/${r.report.acceptedChecks} checks; supplementary ${r.report.supplementaryScenarios}/${r.report.supplementaryChecks} checks)`
+        : `${r.key} no report`
+    )
     .join(", ");
   const ok = failed.length === 0 && completed.length === runs.length;
   return { ok, exit: ok ? 0 : 12, detail };
@@ -2186,6 +2808,47 @@ function runGateSelfTest() {
       mode: "baseline",
       finalAcceptance: true,
     },
+    {
+      name: "candidate modification to a pinned P2-H harness artifact rejected",
+      facts: syntheticGateFacts({
+        status: {
+          staged: [],
+          unstaged: ["tests/integration/p2-h/verify-p2h-browser.js"],
+          untracked: [],
+        },
+        p2hHashes: {
+          ...P2H_IMMUTABLE_HASHES,
+          "verify-p2h-browser.js": "F".repeat(64),
+          "run.cjs": "A".repeat(64),
+          "README.md": "B".repeat(64),
+        },
+      }),
+      ok: false,
+      mode: "candidate",
+      finalAcceptance: false,
+    },
+    {
+      name: "unexpected extra file in integrated P2-H directory rejected",
+      facts: syntheticGateFacts({
+        p2hTracked: [...AUTHORISED_FILES, "extra-helper.cjs"].sort(),
+      }),
+      ok: false,
+      mode: "baseline",
+      finalAcceptance: true,
+    },
+    {
+      name: "modified P1 integration runner hash rejected",
+      facts: syntheticGateFacts({
+        p1Hashes: Object.entries(P1_INTEGRATION_HASHES).map(([file, expected]) => ({
+          file,
+          expected,
+          actual: file === "run.cjs" ? "2".repeat(64) : expected,
+        })),
+      }),
+      ok: false,
+      mode: "baseline",
+      finalAcceptance: true,
+    },
   ];
 
   let failed = 0;
@@ -2537,6 +3200,317 @@ async function runMongoRuntimeSelfTest() {
 }
 
 /* ------------------------------------------------------------------ */
+/* C4 supplementary validator self-test (controlled negative checks)   */
+/* ------------------------------------------------------------------ */
+
+function runSupplementarySelfTest() {
+  const results = [];
+  const record = (name, pass, detail) => {
+    results.push({ name, ok: Boolean(pass), detail: detail === undefined ? null : detail });
+    if (pass) log(`PASS ${name}${detail ? ` :: ${detail}` : ""}`);
+    else logError(`FAIL ${name}${detail ? ` :: ${detail}` : ""}`);
+  };
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "p2h-supp-selftest-"));
+  try {
+    const rgb = Buffer.from([
+      0, 0, 0, 255, 255, 255,
+      255, 255, 255, 255, 255, 255,
+    ]);
+    const imageStream = zlib.deflateSync(rgb);
+    const contentStream = Buffer.from("BT (P2H Expected Marker) Tj ET", "latin1");
+    const parts = [
+      Buffer.from("%PDF-1.4\n", "latin1"),
+      Buffer.from("1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n", "latin1"),
+      Buffer.from("2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n", "latin1"),
+      Buffer.from("3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n", "latin1"),
+      Buffer.from(
+        `4 0 obj << /Length ${contentStream.length} >> stream\n`,
+        "latin1"
+      ),
+      contentStream,
+      Buffer.from("\nendstream endobj\n", "latin1"),
+      Buffer.from(
+        `5 0 obj << /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length ${imageStream.length} >> stream\n`,
+        "latin1"
+      ),
+      imageStream,
+      Buffer.from("\nendstream endobj\n%%EOF\n", "latin1"),
+    ];
+    const validPdf = Buffer.concat(parts);
+    const validFile = path.join(root, "valid.pdf");
+    fs.writeFileSync(validFile, validPdf);
+    const valid = analyzePdfFile(validFile);
+    record(
+      "PDF parser extracts structure, text and raster coverage",
+      valid.magic &&
+        valid.eof &&
+        valid.pages === 1 &&
+        valid.text.includes("P2H Expected Marker") &&
+        valid.images === 1 &&
+        Math.abs((valid.imageMaxNonWhiteFraction ?? 0) - 0.25) < 0.001,
+      `${valid.pages}p/${valid.images}img/${valid.imageMaxNonWhiteFraction}`
+    );
+
+    const validExpectations = evaluatePdfExpectations(valid, {
+      minBytes: 100,
+      minPages: 1,
+      expectedTexts: ["P2H Expected Marker"],
+      forbiddenTexts: ["Unauthorised Person"],
+      requireExtractableText: true,
+      minImages: 1,
+      minNonWhiteFraction: 0.2,
+    });
+    record("valid PDF expectations pass", validExpectations.ok, validExpectations.failures.join("; "));
+
+    const invalid = parsePdfInfo(Buffer.from("not a pdf", "latin1"));
+    record(
+      "invalid PDF rejected by structure expectations",
+      !evaluatePdfExpectations(invalid, { minBytes: 1, minPages: 1 }).ok
+    );
+    const emptyPdf = parsePdfInfo(Buffer.alloc(0));
+    record(
+      "empty PDF rejected by structure expectations",
+      !evaluatePdfExpectations(emptyPdf, { minBytes: 100, minPages: 1, requireExtractableText: true }).ok
+    );
+    record(
+      "missing expected PDF text rejected",
+      !evaluatePdfExpectations(valid, { expectedTexts: ["Absent Synthetic Name"], requireExtractableText: true }).ok
+    );
+    record(
+      "forbidden/unauthorised PDF text rejected",
+      !evaluatePdfExpectations(valid, {
+        expectedTexts: ["P2H Expected Marker"],
+        forbiddenTexts: ["P2H Expected Marker"],
+      }).ok
+    );
+
+    const blankStream = zlib.deflateSync(Buffer.alloc(2 * 2 * 3, 255));
+    const contentLen = contentStream.length;
+    const blankPdf = Buffer.concat([
+      Buffer.from("%PDF-1.4\n", "latin1"),
+      Buffer.from("1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n", "latin1"),
+      Buffer.from("2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n", "latin1"),
+      Buffer.from("3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n", "latin1"),
+      Buffer.from(`4 0 obj << /Length ${contentLen} >> stream\n`, "latin1"),
+      contentStream,
+      Buffer.from("\nendstream endobj\n", "latin1"),
+      Buffer.from(
+        `5 0 obj << /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length ${blankStream.length} >> stream\n`,
+        "latin1"
+      ),
+      blankStream,
+      Buffer.from("\nendstream endobj\n%%EOF\n", "latin1"),
+    ]);
+    const blankInfo = parsePdfInfo(blankPdf);
+    record(
+      "blank rasterized PDF image rejected by coverage threshold",
+      blankInfo.images === 1 &&
+        evaluatePdfExpectations(blankInfo, { minImages: 1, minNonWhiteFraction: 0.05 }).ok === false
+    );
+    const oneBlankPage = evaluatePdfExpectations(
+      {
+        ...valid,
+        imageDetails: [
+          { nonWhiteFraction: 0.25 },
+          { nonWhiteFraction: 0 },
+        ],
+      },
+      { minImages: 2, minNonWhiteFraction: 0.1, minEveryImageNonWhiteFraction: 0.05 }
+    );
+    record(
+      "one blank rasterized page rejected when every image must carry content",
+      oneBlankPage.ok === false && oneBlankPage.failures.some((item) => /image 2/.test(item)),
+      oneBlankPage.failures
+    );
+
+    const attempts = [
+      { seq: 1, method: "PATCH", idempotencyKeyHash: "AAAA1111AAAA1111", bodySha256: "BBBB2222BBBB2222" },
+      { seq: 2, method: "PATCH", idempotencyKeyHash: "AAAA1111AAAA1111", bodySha256: "BBBB2222BBBB2222" },
+    ];
+    record(
+      "same logical operation repeated attempt accepted with one commit",
+      validateIdempotencyEvidence({
+        attempts,
+        committedMutations: 1,
+        expected: { attemptsMin: 2, committedMutations: 1 },
+      }).ok
+    );
+    record(
+      "duplicate committed mutation evidence rejected",
+      !validateIdempotencyEvidence({
+        attempts,
+        committedMutations: 2,
+        expected: { attemptsMin: 2, committedMutations: 1 },
+      }).ok
+    );
+    record(
+      "missing idempotency evidence rejected",
+      !validateIdempotencyEvidence({
+        attempts: [{ seq: 1, method: "PATCH", bodySha256: "BBBB2222BBBB2222" }],
+        committedMutations: 1,
+        expected: { committedMutations: 1 },
+      }).ok
+    );
+    record(
+      "new logical operation must use a distinct key hash",
+      validateIdempotencyEvidence({
+        attempts: [
+          { seq: 1, method: "PATCH", idempotencyKeyHash: "CCCC3333CCCC3333", bodySha256: "DDDD4444DDDD4444" },
+        ],
+        committedMutations: 1,
+        expected: {
+          committedMutations: 1,
+          differentFromKeyHash: "AAAA1111AAAA1111",
+        },
+      }).ok
+    );
+    record(
+      "reused key hash rejected for a new logical operation",
+      !validateIdempotencyEvidence({
+        attempts: [
+          { seq: 1, method: "PATCH", idempotencyKeyHash: "AAAA1111AAAA1111", bodySha256: "DDDD4444DDDD4444" },
+        ],
+        committedMutations: 1,
+        expected: {
+          committedMutations: 1,
+          differentFromKeyHash: "AAAA1111AAAA1111",
+        },
+      }).ok
+    );
+
+    const baseSnapshot = () => ({
+      bookings: {
+        b1: { scheduleId: "s1", slotId: "slot-1", rescheduleCount: 0, userId: "u1" },
+        b2: { scheduleId: "s1", slotId: "slot-2", rescheduleCount: 0, userId: "u2" },
+      },
+      schedules: {
+        s1: { status: "Scheduled", startDate: "2030-01-01", seats: { "slot-1": 4, "slot-2": 3 } },
+        s2: { status: "Scheduled", startDate: "2030-01-03", seats: { "slot-1": 4, "slot-2": 3 } },
+      },
+      users: {
+        u1: { mock: 3, totalMock: 3, mocks: [{ transactionId: "T1" }] },
+        u2: { mock: 2, totalMock: 2, mocks: [{ transactionId: "T2" }] },
+      },
+      activity: { u1: "2030-01-01T00:00:00.000Z", u2: "2029-12-30T00:00:00.000Z" },
+    });
+    const unchangedBefore = baseSnapshot();
+    const unchangedAfter = baseSnapshot();
+    record(
+      "unchanged cross-booking snapshot passes invariants",
+      evaluateBusinessInvariants({ before: unchangedBefore, after: unchangedAfter }).ok
+    );
+    const bookingDrift = baseSnapshot();
+    bookingDrift.bookings.b2.rescheduleCount = 1;
+    record(
+      "unexpected unrelated booking change rejected",
+      !evaluateBusinessInvariants({ before: unchangedBefore, after: bookingDrift }).ok
+    );
+    const creditDrift = baseSnapshot();
+    creditDrift.users.u1.mock = 2;
+    record(
+      "unexpected credit state change rejected",
+      !evaluateBusinessInvariants({ before: unchangedBefore, after: creditDrift }).ok
+    );
+    const capacityDrift = baseSnapshot();
+    capacityDrift.schedules.s2.seats["slot-2"] = 2;
+    record(
+      "unexpected schedule capacity change rejected",
+      !evaluateBusinessInvariants({ before: unchangedBefore, after: capacityDrift }).ok
+    );
+    const moved = baseSnapshot();
+    moved.bookings.b1.scheduleId = "s2";
+    moved.schedules.s1.seats["slot-1"] = 5;
+    moved.schedules.s2.seats["slot-1"] = 3;
+    record(
+      "expected single-booking move and seat swap accepted",
+      evaluateBusinessInvariants({
+        before: unchangedBefore,
+        after: moved,
+        changedBookingIds: ["b1"],
+        changedSlots: [
+          { scheduleId: "s1", slotId: "slot-1", from: 4, to: 5 },
+          { scheduleId: "s2", slotId: "slot-1", from: 4, to: 3 },
+        ],
+        allowedActivityUserIds: ["u1"],
+      }).ok
+    );
+
+    const chartExpected = {
+      labels: ["Listening", "Reading", "Writing", "Speaking", "Overall"],
+      data: [7, 7.5, 6.5, 7, 7],
+      label: "IELTS Scores",
+      backgroundColor: ["#2563EB", "#16A34A", "#CA8A04", "#DC2626", "#6B7280"],
+    };
+    const extractedGood = [
+      {
+        labels: [...chartExpected.labels],
+        datasets: [
+          {
+            label: chartExpected.label,
+            data: [...chartExpected.data],
+            backgroundColor: [...chartExpected.backgroundColor],
+          },
+        ],
+      },
+    ];
+    record("correct TRF chart label/score mapping accepted", validateChartMapping(extractedGood, chartExpected).ok);
+    const extractedBad = [
+      { labels: [...chartExpected.labels], datasets: [{ label: chartExpected.label, data: [6, 7.5, 6.5, 7, 7], backgroundColor: [...chartExpected.backgroundColor] }] },
+    ];
+    record("incorrect TRF chart data rejected", !validateChartMapping(extractedBad, chartExpected).ok);
+    const extractedWrongLabels = [
+      { labels: ["Listening", "Reading", "Writing", "Speaking", "Total"], datasets: [{ label: chartExpected.label, data: [...chartExpected.data], backgroundColor: [...chartExpected.backgroundColor] }] },
+    ];
+    record("incorrect TRF chart labels rejected", !validateChartMapping(extractedWrongLabels, chartExpected).ok);
+
+    const acceptedCounts = [8, 13, 5, 5, 7, 5, 36, 3, 12, 10, 5, 4];
+    const syntheticScenario = (id, checks) => ({
+      id,
+      status: "PASS",
+      checks: Array.from({ length: checks }, () => ({ ok: true })),
+    });
+    const fullScenarios = [
+      ...ACCEPTED_SCENARIO_IDS.map((id, index) => syntheticScenario(id, acceptedCounts[index])),
+      ...SUPPLEMENTARY_SCENARIO_IDS.map((id) => syntheticScenario(id, 2)),
+    ];
+    const coverageOk = summariseBrowserReport({ scenarios: fullScenarios, expectedIds: MANDATORY_SCENARIO_IDS });
+    record(
+      "complete browser scenario coverage accepted (12 accepted/113 checks + supplementary)",
+      coverageOk.ok && coverageOk.acceptedChecks === 113 && coverageOk.supplementaryScenarios === SUPPLEMENTARY_SCENARIO_IDS.length,
+      `${coverageOk.acceptedChecks}/${coverageOk.supplementaryScenarios}`
+    );
+    const missing = fullScenarios.filter((scenario) => scenario.id !== "PDF8");
+    record(
+      "missing mandatory supplementary scenario rejected",
+      !summariseBrowserReport({ scenarios: missing, expectedIds: MANDATORY_SCENARIO_IDS }).ok
+    );
+    const failedScenario = fullScenarios.map((scenario) =>
+      scenario.id === "S8A" ? { ...scenario, status: "FAIL" } : scenario
+    );
+    record(
+      "failed supplementary scenario rejected",
+      !summariseBrowserReport({ scenarios: failedScenario, expectedIds: MANDATORY_SCENARIO_IDS }).ok
+    );
+    const acceptedDrift = fullScenarios.map((scenario) =>
+      scenario.id === "A2" ? { ...scenario, checks: scenario.checks.slice(0, 3) } : scenario
+    );
+    record(
+      "accepted browser assertion baseline drift rejected",
+      !summariseBrowserReport({ scenarios: acceptedDrift, expectedIds: MANDATORY_SCENARIO_IDS }).ok
+    );
+  } finally {
+    try {
+      fs.rmSync(root, { recursive: true, force: true });
+    } catch {
+      /* ignored */
+    }
+  }
+  const failed = results.filter((result) => !result.ok);
+  log(`supplementary self-test: ${results.length - failed.length}/${results.length}`);
+  return failed.length ? 1 : 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* Main                                                                 */
 /* ------------------------------------------------------------------ */
 
@@ -2549,6 +3523,7 @@ async function main() {
   if (mode === "gate-self-test") return runGateSelfTest();
   if (mode === "orchestrate-self-test") return runOrchestrateSelfTest();
   if (mode === "infra-self-test") return runInfraSelfTest();
+  if (mode === "supplementary-self-test") return runSupplementarySelfTest();
   if (mode === "mongo-runtime-self-test") return runMongoRuntimeSelfTest();
 
   const gate = preflight({ expectedRunnerSha: args["expect-runner-sha"] });
@@ -2631,4 +3606,17 @@ module.exports = {
   verifyHostedBuild,
   runInfraSelfTest,
   runMongoRuntimeSelfTest,
+  runSupplementarySelfTest,
+  ACCEPTED_SCENARIO_IDS,
+  SUPPLEMENTARY_SCENARIO_IDS,
+  MANDATORY_SCENARIO_IDS,
+  ACCEPTED_BROWSER_CHECKS,
+  BASELINE_SERVICE_CHECKS,
+  parsePdfInfo,
+  analyzePdfFile,
+  evaluatePdfExpectations,
+  evaluateBusinessInvariants,
+  validateIdempotencyEvidence,
+  validateChartMapping,
+  summariseBrowserReport,
 };

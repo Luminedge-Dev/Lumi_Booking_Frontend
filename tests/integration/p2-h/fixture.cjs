@@ -259,6 +259,86 @@ function buildPlan(referenceMs) {
     },
   ];
 
+  // Supplementary synthetic identity fields for the C4 PDF/TRF verification
+  // surfaces. They are deterministic, use only example.test synthetic data and
+  // are deliberately excluded from the existing fixture inventory/fingerprint
+  // so the accepted P2-H fixture contract remains unchanged.
+  users.forEach((user, index) => {
+    const serial = String(index + 1).padStart(2, "0");
+    user.contactNo = `+88017000000${serial}`;
+    user.passportNumber = `P2H-PASS-${serial}`;
+    user.transactionId =
+      (user.mocks && user.mocks[0] && user.mocks[0].transactionId) ||
+      `TXN-P2H-${user.key.toUpperCase()}`;
+  });
+
+  // Supplementary TRF feedback/admin data for the eligible student's s1
+  // schedule. Consumed only by the TRF surface and Bar-chart scenario.
+  const eligibleUser = users.find((user) => user.key === "eligible");
+  eligibleUser.dateOfBirth = "2001-05-15";
+  eligibleUser.sex = "M";
+  eligibleUser.resultsBySchedule = {
+    [SCHEDULE.s1]: [
+      {
+        segment: "listening",
+        marks: "7",
+        feedback: "Synthetic P2H listening feedback.",
+        timestamp: new Date(referenceMs - 2 * DAY_MS).toISOString(),
+      },
+      {
+        segment: "reading",
+        marks: "7.5",
+        feedback: "Synthetic P2H reading feedback.",
+        timestamp: new Date(referenceMs - 2 * DAY_MS).toISOString(),
+      },
+      {
+        segment: "writing",
+        marks: {
+          task1_overall: "6.0",
+          task1_TA: "6",
+          task1_CC: "6",
+          task1_LR: "6",
+          task1_GRA: "6",
+          task2_overall: "7.0",
+          task2_TR: "7",
+          task2_CC: "7",
+          task2_LR: "7",
+          task2_GRA: "7",
+        },
+        feedback: {
+          writingTask1: ["Synthetic P2H Task 1 note."],
+          writingTask2: ["Synthetic P2H Task 2 note."],
+          task1Notes: ["Synthetic TA note", "", "", "", ""],
+          task2Notes: ["Synthetic TR note", "", "", "", ""],
+        },
+        admin: "Synthetic P2H Writing Sign",
+        timestamp: new Date(referenceMs - 2 * DAY_MS).toISOString(),
+      },
+      {
+        segment: "speaking",
+        marks: { FC: "7", LR: "7", GRA: "7", PRO: "7", Total: "7" },
+        feedback: "Synthetic P2H speaking feedback.",
+        admin: "Synthetic P2H Speaking Sign",
+        timestamp: new Date(referenceMs - 2 * DAY_MS).toISOString(),
+      },
+    ],
+  };
+  eligibleUser.feedbackStatusBySchedule = {
+    [SCHEDULE.s1]: { listening: true, reading: true, writing: true, speaking: true },
+  };
+  eligibleUser.adminSectionBySchedule = {
+    [SCHEDULE.s1]: {
+      adminComments: "Synthetic P2H Admin Comment",
+      schemeCode: "P2H-SCHEME",
+      resultDate: new Date(referenceMs + 1000).toISOString().slice(0, 10),
+      adminSignature: "Synthetic P2H Admin Sign",
+      overallScore: "7.0",
+      proficiencyLevel: "Good User",
+      centreName: "P2H Synthetic Centre",
+      testDate: dhakaDateString(referenceMs + 5 * DAY_MS),
+    },
+  };
+
   const courses = [
     { key: "ielts", _id: COURSE.ielts, name: "IELTS", homeBasedSystems: ["Computer-Based"] },
     { key: "pte", _id: COURSE.pte, name: "Pearson PTE", homeBasedSystems: [] },

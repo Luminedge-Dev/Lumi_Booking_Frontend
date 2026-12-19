@@ -8,8 +8,9 @@
  *   mail      reconstructed D2 mail-path checks (loopback SMTP sink)
  *   http      reconstructed D2 HTTP compatibility matrix
  *   auth      direct backend authorization matrix
+ *   cors      direct backend CORS/preflight/security matrix (P2-H-B-C4)
  *   images    controlled image-optimizer probe (needs --frontend-origin)
- *   all       versions + mail + http + auth (+ images when an origin is given)
+ *   all       versions + mail + http + auth + cors (+ images when an origin is given)
  *
  * The original D2 probe scripts were deleted; these are reconstructed
  * equivalents derived from context/testing.md 9.22 and the real backend.
@@ -462,6 +463,210 @@ async function runAuth({ origin, tokens, ids, scheduleId, bookingId }) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Direct CORS matrix (real Express backend, P2-H-B-C4)                 */
+/* ------------------------------------------------------------------ */
+
+async function runCors({ origin, tokens, bookingId, db, backendRequire }) {
+  const APPROVED = "http://localhost:3000";
+  const REJECTED = "http://evil.example.test";
+  const reschedulePath = `/api/v1/user/bookings/${bookingId}/reschedule`;
+  const call = async (method, pathname, { originHeader, headers = {}, body } = {}) => {
+    const finalHeaders = { ...headers };
+    if (originHeader !== undefined) finalHeaders.Origin = originHeader;
+    if (body !== undefined) finalHeaders["Content-Type"] = "application/json";
+    const res = await fetch(`${origin}${pathname}`, {
+      method,
+      headers: finalHeaders,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      redirect: "manual",
+    });
+    const text = await res.text();
+    return { status: res.status, headers: res.headers, text };
+  };
+  const header = (res, name) => res.headers.get(name);
+  const dbFingerprint = async () => {
+    const collections = ["users", "courses", "schedules", "bookingMock", "reminderDeliveries"];
+    const counts = {};
+    for (const name of collections) counts[name] = await db.collection(name).countDocuments();
+    const { ObjectId } = backendRequire("mongodb");
+    const booking = await db
+      .collection("bookingMock")
+      .findOne({ _id: new ObjectId(bookingId) })
+      .catch(() => null);
+    return JSON.stringify({
+      counts,
+      booking: booking
+        ? {
+            scheduleId: booking.scheduleId || null,
+            slotId: booking.slotId || null,
+            rescheduleCount: booking.rescheduleCount || 0,
+            lastIdempotencyKey: booking.lastIdempotencyKey || null,
+            history: Array.isArray(booking.rescheduleHistory) ? booking.rescheduleHistory.length : 0,
+          }
+        : null,
+    });
+  };
+  const writeCount = async () => {
+    const counts = {};
+    for (const name of ["users", "courses", "schedules", "bookingMock", "reminderDeliveries"]) {
+      counts[name] = await db.collection(name).countDocuments();
+    }
+    return counts;
+  };
+
+  const beforeWrites = await writeCount();
+  const preflightBefore = await dbFingerprint();
+
+  const approvedPreflight = await call("OPTIONS", reschedulePath, {
+    originHeader: APPROVED,
+    headers: {
+      "Access-Control-Request-Method": "PATCH",
+      "Access-Control-Request-Headers": "authorization,content-type,idempotency-key",
+    },
+  });
+  check(
+    "CORS 01 approved origin preflight 204 with exact allow-origin, credentials and no wildcard",
+    approvedPreflight.status === 204 &&
+      header(approvedPreflight, "access-control-allow-origin") === APPROVED &&
+      header(approvedPreflight, "access-control-allow-credentials") === "true",
+    `${approvedPreflight.status}/origin=${header(approvedPreflight, "access-control-allow-origin")}/cred=${header(approvedPreflight, "access-control-allow-credentials")}`
+  );
+  check(
+    "CORS 02 approved origin preflight advertises Access-Control-Max-Age: 600 and Vary: Origin",
+    header(approvedPreflight, "access-control-max-age") === "600" &&
+      /origin/i.test(header(approvedPreflight, "vary") || ""),
+    `max-age=${header(approvedPreflight, "access-control-max-age")}/vary=${header(approvedPreflight, "vary")}`
+  );
+  const allowMethods = (header(approvedPreflight, "access-control-allow-methods") || "")
+    .split(",")
+    .map((method) => method.trim().toUpperCase());
+  check(
+    "CORS 03 approved preflight advertises GET POST PUT PATCH DELETE",
+    ["GET", "POST", "PUT", "PATCH", "DELETE"].every((method) => allowMethods.includes(method)),
+    allowMethods.join(",")
+  );
+  const allowHeaders = (header(approvedPreflight, "access-control-allow-headers") || "").toLowerCase();
+  check(
+    "CORS 04 approved preflight allows authorization, content-type and idempotency-key",
+    ["authorization", "content-type", "idempotency-key"].every((name) => allowHeaders.includes(name)),
+    allowHeaders
+  );
+
+  const methodResults = [];
+  for (const method of ["GET", "POST", "PUT", "PATCH", "DELETE"]) {
+    const res = await call("OPTIONS", reschedulePath, {
+      originHeader: APPROVED,
+      headers: { "Access-Control-Request-Method": method },
+    });
+    const allowed = (header(res, "access-control-allow-methods") || "").toUpperCase().includes(method);
+    methodResults.push({
+      method,
+      status: res.status,
+      maxAge: header(res, "access-control-max-age"),
+      allowed,
+    });
+  }
+  check(
+    "CORS 05 every approved method preflight is 204 with method listed and max-age 600",
+    methodResults.every((row) => row.status === 204 && row.allowed && row.maxAge === "600"),
+    JSON.stringify(methodResults)
+  );
+
+  const rejectedPreflight = await call("OPTIONS", reschedulePath, {
+    originHeader: REJECTED,
+    headers: {
+      "Access-Control-Request-Method": "PATCH",
+      "Access-Control-Request-Headers": "authorization,content-type,idempotency-key",
+    },
+  });
+  check(
+    "CORS 06 rejected origin preflight has no allow-origin/methods/headers/credentials/max-age",
+    rejectedPreflight.status === 403 &&
+      header(rejectedPreflight, "access-control-allow-origin") === null &&
+      header(rejectedPreflight, "access-control-allow-credentials") === null &&
+      header(rejectedPreflight, "access-control-allow-methods") === null &&
+      header(rejectedPreflight, "access-control-allow-headers") === null &&
+      header(rejectedPreflight, "access-control-max-age") === null,
+    `${rejectedPreflight.status}/origin=${header(rejectedPreflight, "access-control-allow-origin")}/max-age=${header(rejectedPreflight, "access-control-max-age")}`
+  );
+
+  const approvedActual = await call("GET", "/api/v1/courses", { originHeader: APPROVED });
+  check(
+    "CORS 07 approved actual GET returns allow-origin/credentials without a preflight max-age header",
+    approvedActual.status === 200 &&
+      header(approvedActual, "access-control-allow-origin") === APPROVED &&
+      header(approvedActual, "access-control-allow-credentials") === "true" &&
+      header(approvedActual, "access-control-max-age") === null,
+    `${approvedActual.status}/origin=${header(approvedActual, "access-control-allow-origin")}/max-age=${header(approvedActual, "access-control-max-age")}`
+  );
+
+  const rejectedActual = await call("GET", "/api/v1/courses", { originHeader: REJECTED });
+  check(
+    "CORS 08 rejected origin actual GET is refused without CORS grant or max-age",
+    rejectedActual.status === 403 &&
+      header(rejectedActual, "access-control-allow-origin") === null &&
+      header(rejectedActual, "access-control-max-age") === null,
+    `${rejectedActual.status}/origin=${header(rejectedActual, "access-control-allow-origin")}`
+  );
+
+  const unauthPatch = await call("PATCH", reschedulePath, {
+    originHeader: APPROVED,
+    headers: { "Idempotency-Key": "P2H-CORS-UNAUTH-1" },
+    body: { newScheduleId: "6500000000000000000000aa", newSlotId: "slot-1" },
+  });
+  check(
+    "CORS 09 protected PATCH without token remains 401 (no max-age) with approved CORS headers",
+    unauthPatch.status === 401 &&
+      header(unauthPatch, "access-control-allow-origin") === APPROVED &&
+      header(unauthPatch, "access-control-max-age") === null,
+    `${unauthPatch.status}/origin=${header(unauthPatch, "access-control-allow-origin")}/max-age=${header(unauthPatch, "access-control-max-age")}`
+  );
+
+  const foreignPatch = await call("PATCH", reschedulePath, {
+    originHeader: APPROVED,
+    headers: {
+      Authorization: `Bearer ${tokens.other}`,
+      "Idempotency-Key": "P2H-CORS-OTHER-1",
+    },
+    body: { newScheduleId: "6500000000000000000000aa", newSlotId: "slot-1" },
+  });
+  check(
+    "CORS 10 foreign-token PATCH remains refused by ownership/auth guard after CORS",
+    [401, 403].includes(foreignPatch.status) &&
+      header(foreignPatch, "access-control-max-age") === null,
+    `${foreignPatch.status}`
+  );
+
+  const noMutationPreflight = await call("OPTIONS", "/api/v1/user/bookings", {
+    originHeader: APPROVED,
+    headers: { "Access-Control-Request-Method": "POST" },
+  });
+  const afterWrites = await writeCount();
+  const preflightAfter = await dbFingerprint();
+  check(
+    "CORS 11 OPTIONS and rejected GET/PATCH caused zero database mutations",
+    rejectedActual.status !== 200 &&
+      foreignPatch.status >= 400 &&
+      JSON.stringify(beforeWrites) === JSON.stringify(afterWrites) &&
+      preflightBefore === preflightAfter,
+    `${JSON.stringify(beforeWrites)} -> ${JSON.stringify(afterWrites)}; preflight=${noMutationPreflight.status}`
+  );
+
+  const wildcardResponses = [approvedPreflight, approvedActual, unauthPatch];
+  const noWildcard = wildcardResponses.every(
+    (res) => header(res, "access-control-allow-origin") !== "*"
+  );
+  const noRejectedReflection = [rejectedPreflight, rejectedActual].every(
+    (res) => header(res, "access-control-allow-origin") !== REJECTED
+  );
+  check(
+    "CORS 12 no wildcard origin on allowed responses and no reflection of rejected origin",
+    noWildcard && noRejectedReflection,
+    `wildcard=${!noWildcard}/reflected=${!noRejectedReflection}`
+  );
+}
+
+/* ------------------------------------------------------------------ */
 /* Mail                                                                 */
 /* ------------------------------------------------------------------ */
 
@@ -658,7 +863,7 @@ async function main() {
       }
     }
 
-    const needsBackend = ["all", "mail", "http", "auth"].includes(mode);
+    const needsBackend = ["all", "mail", "http", "auth", "cors"].includes(mode);
     if (needsBackend) {
       process.env.NODE_ENV = "test";
       process.env.JWT_SECRET = jwtSecret;
@@ -684,6 +889,15 @@ async function main() {
           db: backend.db,
           backendRequire,
           dbName,
+        });
+      }
+      if (mode === "all" || mode === "cors") {
+        await runCors({
+          origin: backend.origin,
+          tokens: seeded.tokens,
+          bookingId: seeded.bookingId,
+          db: backend.db,
+          backendRequire,
         });
       }
     }
@@ -716,7 +930,7 @@ async function main() {
   }
 }
 
-module.exports = { runVersions, runHttp, runAuth, runMail, runImages, startSmtpSink };
+module.exports = { runVersions, runHttp, runAuth, runCors, runMail, runImages, startSmtpSink };
 
 if (require.main === module) {
   main()
