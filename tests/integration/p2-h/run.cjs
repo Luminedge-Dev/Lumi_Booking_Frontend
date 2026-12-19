@@ -18,11 +18,14 @@
  *   --mode gate-self-test       pure, read-only lifecycle-gate predicate simulations
  *   --mode orchestrate-self-test pure stage-accounting / failure-propagation self-test
  *
- * Entry-gate lifecycle (P2-H-B-C1, LUM-I86):
+ * Entry-gate lifecycle (P2-H-B-C1, LUM-I86; P2-H-B-C2):
  *   baseline             HEAD == 682dc30 (the committed P2-H-A revision), clean tree.
- *   candidate            HEAD == 682dc30, index clean, no untracked files, and ONLY
- *                        run.cjs + README.md modified in the worktree. Not final
- *                        acceptance; `--mode all` refuses it.
+ *   candidate            index clean, no untracked files; all committed changes
+ *                        since 682dc30 (if any) and all unstaged changes are
+ *                        limited to run.cjs + README.md. Covers review of the
+ *                        first corrective at 682dc30 and an uncommitted successor
+ *                        corrective on top of an already committed corrective.
+ *                        Not final acceptance; `--mode all` refuses it.
  *   committed-corrective HEAD descends from 682dc30, worktree clean, and every path
  *                        touched by the corrective commits is one of run.cjs or
  *                        README.md. Final acceptance.
@@ -69,7 +72,10 @@ const EXPECTED = Object.freeze({
   support: 3,
   p1Files: 5,
   p2hFiles: 6,
-  backendHead: "d86f5b9a56297ac64d154ca4755d8a64df5318bc",
+  /* Verified backend baseline: P3-FAST-01 CORS preflight caching corrective
+   * (5f5bfbb, parent d86f5b9; only app.js and tests/hotfix/fix-cors-patch.test.js
+   * changed; package.json and package-lock.json hashes unchanged). Exact SHA only. */
+  backendHead: "5f5bfbb149efab4a67ea5b987557a5e563f5f333",
   referenceHead: "cfae255e2e7f128f5aa7fbd29514e617e13ba020",
   guardSha: "E9CA93D402890C528066C4B66BF8329434B0AFF3436E4E38D3D12EEC28134F0F",
   nextConfigSha: "54573E76ADA1CB8A0A205A87F9519F54C8F452CEE87895D9545C69DB0DAA2BED",
@@ -500,6 +506,8 @@ function evaluateEntryGate(facts) {
   const status = facts.status || { staged: [], unstaged: [], untracked: [] };
   const clean = status.staged.length === 0 && status.unstaged.length === 0 && status.untracked.length === 0;
   const atBaseline = facts.head === facts.baselineHead;
+  const committedPaths = (facts.changed && facts.changed.all) || [];
+  const unauthorisedCommitted = committedPaths.filter((file) => !authorised.has(file));
 
   let mode = "invalid";
   let reason = "";
@@ -507,21 +515,18 @@ function evaluateEntryGate(facts) {
     reason = `branch ${facts.branch}`;
   } else if (!facts.baselineAncestor) {
     reason = `${facts.baselineHead} is not an ancestor of ${facts.head}`;
-  } else if (atBaseline) {
-    if (clean) mode = "baseline";
-    else if (status.staged.length === 0 && status.untracked.length === 0 && onlyCorrective(status.unstaged)) {
-      mode = "candidate";
-    } else {
-      reason = `unexpected worktree changes (staged ${status.staged.length}, unstaged ${
-        status.unstaged.join(",") || "0"
-      }, untracked ${status.untracked.length})`;
-    }
-  } else if (!clean) {
-    reason = "a committed corrective must have a clean worktree and index";
-  } else if (!onlyCorrective(facts.changed.all)) {
-    reason = `unauthorised committed paths: ${facts.changed.all.filter((f) => !authorised.has(f)).join(",")}`;
+  } else if (unauthorisedCommitted.length > 0) {
+    reason = `unauthorised committed paths: ${unauthorisedCommitted.join(",")}`;
+  } else if (!atBaseline && !onlyCorrective(committedPaths)) {
+    reason = "committed correction does not touch the authorised corrective paths";
+  } else if (clean) {
+    mode = atBaseline ? "baseline" : "committed-corrective";
+  } else if (status.staged.length === 0 && status.untracked.length === 0 && onlyCorrective(status.unstaged)) {
+    mode = "candidate";
   } else {
-    mode = "committed-corrective";
+    reason = `unexpected worktree changes (staged ${status.staged.length}, unstaged ${
+      status.unstaged.join(",") || "0"
+    }, untracked ${status.untracked.length})`;
   }
   const finalAcceptance = mode === "baseline" || mode === "committed-corrective";
 
@@ -1701,6 +1706,42 @@ function runGateSelfTest() {
       finalAcceptance: true,
     },
     {
+      name: "candidate accepted on committed corrective with authorised unstaged paths",
+      facts: syntheticGateFacts({
+        head: "b".repeat(40),
+        changed: { net: corrective, all: corrective },
+        status: { staged: [], unstaged: corrective, untracked: [] },
+      }),
+      ok: true,
+      mode: "candidate",
+      finalAcceptance: false,
+    },
+    {
+      name: "committed corrective with unexpected worktree change rejected",
+      facts: syntheticGateFacts({
+        head: "b".repeat(40),
+        changed: { net: corrective, all: corrective },
+        status: { staged: [], unstaged: ["src/lib/http.ts"], untracked: [] },
+      }),
+      ok: false,
+      mode: "invalid",
+      finalAcceptance: false,
+    },
+    {
+      name: "unauthorised committed descendant with authorised worktree edit rejected",
+      facts: syntheticGateFacts({
+        head: "b".repeat(40),
+        changed: {
+          net: [...corrective, "src/lib/http.ts"],
+          all: [...corrective, "src/lib/http.ts"],
+        },
+        status: { staged: [], unstaged: corrective, untracked: [] },
+      }),
+      ok: false,
+      mode: "invalid",
+      finalAcceptance: false,
+    },
+    {
       name: "wrong branch rejected",
       facts: syntheticGateFacts({ branch: "main" }),
       ok: false,
@@ -1764,6 +1805,27 @@ function runGateSelfTest() {
     {
       name: "changed backend revision rejected",
       facts: syntheticGateFacts({ backendHead: "c".repeat(40) }),
+      ok: false,
+      mode: "baseline",
+      finalAcceptance: true,
+    },
+    {
+      name: "verified backend P3-FAST-01 revision accepted",
+      facts: syntheticGateFacts({ backendHead: "5f5bfbb149efab4a67ea5b987557a5e563f5f333" }),
+      ok: true,
+      mode: "baseline",
+      finalAcceptance: true,
+    },
+    {
+      name: "previous backend baseline rejected after verified revision update",
+      facts: syntheticGateFacts({ backendHead: "d86f5b9a56297ac64d154ca4755d8a64df5318bc" }),
+      ok: false,
+      mode: "baseline",
+      finalAcceptance: true,
+    },
+    {
+      name: "dirty backend repository rejected",
+      facts: syntheticGateFacts({ backendClean: false }),
       ok: false,
       mode: "baseline",
       finalAcceptance: true,

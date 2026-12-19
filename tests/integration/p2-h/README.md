@@ -21,7 +21,9 @@ It does **not** change application behaviour, dependencies, configuration,
 authentication, the backend or the frozen reference. P2-H-A is infrastructure
 construction; P2-H-B is the acceptance execution; P2-H-B-C1 corrects the
 lifecycle gate and orchestration coverage (`LUM-I86`, `LUM-I87`) without
-changing any application assertion.
+changing any application assertion. P2-H-B-C2 reconciles the verified backend
+baseline with the committed P3-FAST-01 CORS preflight caching corrective
+(`maxAge: 600`) and keeps the lifecycle-aware gate strict.
 
 The P1 Admin infrastructure under `tests/integration/p1-admin-browser/` is
 **unchanged** and is not extended by this work.
@@ -31,7 +33,7 @@ The P1 Admin infrastructure under `tests/integration/p1-admin-browser/` is
 | Role | Path | Revision |
 |---|---|---|
 | Canonical frontend baseline | `Lumi_Booking_Frontend` | `682dc30538d701373f9f34c1f6c9aca35435ade6` |
-| Backend | `Lumi_Booking_Backend` | `d86f5b9a56297ac64d154ca4755d8a64df5318bc` |
+| Backend (verified P3-FAST-01 baseline) | `Lumi_Booking_Backend` | `5f5bfbb149efab4a67ea5b987557a5e563f5f333` |
 | Frozen reference | `Luminedge_Booking_Frontend_Production` | `cfae255e2e7f128f5aa7fbd29514e617e13ba020` |
 
 `682dc30` is the committed P2-H-A baseline. The Q-J/LUM-I86 corrective may add
@@ -39,6 +41,12 @@ descendant commits that touch **only** `tests/integration/p2-h/run.cjs` and
 `tests/integration/p2-h/README.md`; the gate accepts that state as
 `committed-corrective`. It does not hardcode the future corrective SHA, so it
 does not become stale when this file is committed.
+
+The backend gate requires the exact verified SHA `5f5bfbb` (the P3-FAST-01
+CORS preflight caching corrective; parent `d86f5b9`, modifying only `app.js`
+and `tests/hotfix/fix-cors-patch.test.js`, with `package.json` and
+`package-lock.json` hashes unchanged). It does not accept an arbitrary
+backend HEAD, branch name or backend ancestry.
 
 A local Git identity is not a deployed revision. Nothing here proves a hosting
 association or a deployed build (`LUM-I39`).
@@ -119,7 +127,7 @@ node tests/integration/p2-h/verify-p2h-services.cjs --backend <backend> --mode a
      [--frontend-origin http://127.0.0.1:<port>]
 ```
 
-## Entry-gate lifecycle (`LUM-I86`)
+## Entry-gate lifecycle (`LUM-I86`; P2-H-B-C2)
 
 The gate classifies the repository before anything is installed or started. It
 never accepts an arbitrary descendant merely because it shares an ancestor.
@@ -127,13 +135,20 @@ never accepts an arbitrary descendant merely because it shares an ancestor.
 | State | Condition | Final acceptance |
 |---|---|---|
 | `baseline` | `HEAD == 682dc30`, worktree and index clean | yes |
-| `candidate` | `HEAD == 682dc30`, index clean, no untracked files, only `run.cjs` + `README.md` modified in the worktree | **no** — `--mode all` refuses |
+| `candidate` | index clean, no untracked files; committed changes since `682dc30` (if any) and all unstaged changes are limited to `run.cjs` + `README.md` | **no** — `--mode all` refuses |
 | `committed-corrective` | `HEAD` descends from `682dc30`, clean, and every path touched by `682dc30..HEAD` is `run.cjs` or `README.md` | yes |
+
+`candidate` covers both review of the first corrective on the `682dc30`
+baseline and an uncommitted successor corrective on top of an already committed
+corrective. Once the developer commits it, the same changes classify as
+`committed-corrective` without any future SHA being hardcoded.
 
 The committed-path check uses both the net tree difference **and** every path
 named by commits in the range, so an unauthorised edit that was later reverted
 is still rejected. The tracked count must stay `163`; all protected
 application, dependency, P1 and P2-H immutable hashes are still verified.
+Backend identity remains an exact SHA check (`5f5bfbb`), and any unknown or
+dirty backend revision is rejected.
 
 Runner identity: the gate prints the SHA-256 of `run.cjs`. In a committed state
 the worktree is the committed blob. A reviewer may pin the reviewed bytes with
@@ -148,7 +163,8 @@ the gate. There is no skip flag and no unrestricted bypass.
    manifest below.
 
 A candidate-state `--mode preflight` is expected to pass while reviewing the
-corrective, but that is **not** final acceptance.
+corrective, but that is **not** final acceptance. `--mode all` refuses a
+candidate worktree with exit code `10`.
 
 ## Fixture reference-time policy
 
