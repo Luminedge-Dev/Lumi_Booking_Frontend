@@ -66,7 +66,8 @@ const REFERENCE_DIR = path.join(WORKSPACE_ROOT, "Luminedge_Booking_Frontend_Prod
 const HARNESS = path.join(HERE, "verify-p1g-browser.js");
 const GUARD = path.join(HERE, "outbound-guard.cjs");
 const FIXTURE = path.join(HERE, "fixture.cjs");
-const MONGOD = "C:\\Program Files\\MongoDB\\Server\\8.0\\bin\\mongod.exe";
+const MONGOD_BIN_ENV = "MONGOD_BIN";
+const MONGOD_PROBE_TIMEOUT_MS = 15000;
 const EDGE = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
 const TEMP_BASE = path.join(os.tmpdir(), "opencode");
 const NPM_CLI = path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
@@ -78,7 +79,8 @@ const EXPECTED = Object.freeze({
   frontendBranch: "feat/production-parity-migration",
   /** Developer-committed IMG1-C1 revision; HEAD must contain it. */
   frontendAncestor: "189ae2e2db6aa47359f88e564a55000b5f1bcd41",
-  backendHead: "d86f5b9a56297ac64d154ca4755d8a64df5318bc",
+  /** Verified backend P3-FAST-01 baseline: parent d86f5b9, CORS maxAge only. */
+  backendHead: "5f5bfbb149efab4a67ea5b987557a5e563f5f333",
   referenceHead: "cfae255e2e7f128f5aa7fbd29514e617e13ba020",
   harnessSha: "7946EC8AFB03DF326DF0CE4050AC1BBA2B674FACF6FB48EEC3A9583889B4DA6B",
   nextConfigSha: "54573E76ADA1CB8A0A205A87F9519F54C8F452CEE87895D9545C69DB0DAA2BED",
@@ -139,12 +141,107 @@ function sha256File(file) {
   return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex").toUpperCase();
 }
 
+/**
+ * Shared integration-runner MongoDB executable contract (LUM-I89).
+ * Both the P1 and P2-H runners require an explicit absolute MONGOD_BIN path,
+ * verify that the file is runnable and reports a MongoDB server version, and
+ * never fall back to PATH, a developer-specific home directory, an existing
+ * service/database, or an automatic download.
+ */
+function resolveMongoExecutable({ env = process.env, timeoutMs = MONGOD_PROBE_TIMEOUT_MS } = {}) {
+  const raw = env[MONGOD_BIN_ENV];
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new Error(`${MONGOD_BIN_ENV} is required: set it to an explicit absolute mongod executable path`);
+  }
+  const supplied = raw.trim();
+  if (!path.isAbsolute(supplied)) {
+    throw new Error(`${MONGOD_BIN_ENV} must be an absolute path, got: ${supplied}`);
+  }
+  const executable = path.resolve(supplied);
+  let stat;
+  try {
+    stat = fs.statSync(executable);
+  } catch {
+    throw new Error(`${MONGOD_BIN_ENV} executable not found: ${executable}`);
+  }
+  if (!stat.isFile()) {
+    throw new Error(`${MONGOD_BIN_ENV} path is not a file: ${executable}`);
+  }
+  const probe = spawnSync(executable, ["--version"], {
+    encoding: "utf8",
+    timeout: timeoutMs,
+    windowsHide: true,
+  });
+  if (probe.error) {
+    throw new Error(`${MONGOD_BIN_ENV} executable could not be run (${executable}): ${probe.error.message}`);
+  }
+  if (probe.status !== 0) {
+    throw new Error(`${MONGOD_BIN_ENV} --version exited ${probe.status}: ${executable}`);
+  }
+  const output = `${probe.stdout || ""}\n${probe.stderr || ""}`;
+  const match = output.match(/db version v(\d+\.\d+\.\d+)/i);
+  if (!match) {
+    throw new Error(`${MONGOD_BIN_ENV} is not a MongoDB server binary (no "db version vX.Y.Z" output): ${executable}`);
+  }
+  return { executable, version: match[1] };
+}
+
+function buildMongoArgs({ dbpath, port, replSet }) {
+  return [
+    "--dbpath",
+    dbpath,
+    "--port",
+    String(port),
+    "--bind_ip",
+    "127.0.0.1",
+    "--replSet",
+    replSet,
+    "--quiet",
+  ];
+}
+
+function assertIsolatedMongoConfig({ root, dbpath, port, bindIp = "127.0.0.1" }) {
+  if (bindIp !== "127.0.0.1") {
+    throw new Error(`mongod bind address must be loopback 127.0.0.1, got ${bindIp}`);
+  }
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || port === 27017) {
+    throw new Error(`refusing non-isolated mongod port: ${port}`);
+  }
+  const rootResolved = path.resolve(root);
+  const dbResolved = path.resolve(dbpath);
+  if (!(dbResolved === rootResolved || dbResolved.startsWith(rootResolved + path.sep))) {
+    throw new Error(`mongod dbpath must stay inside the task temp root: ${dbpath}`);
+  }
+  return true;
+}
+
+function evaluateBackendIdentity({ head, clean, packageSha, lockSha }) {
+  const problems = [];
+  if (head !== EXPECTED.backendHead) problems.push(`HEAD ${head} != ${EXPECTED.backendHead}`);
+  if (!clean) problems.push("worktree is not clean");
+  if (packageSha !== EXPECTED.backendPackageSha) problems.push(`package.json ${packageSha}`);
+  if (lockSha !== EXPECTED.backendLockSha) problems.push(`package-lock.json ${lockSha}`);
+  return {
+    ok: problems.length === 0,
+    detail: problems.length ? problems.join("; ") : `backend @ ${head.slice(0, 7)}, clean, dependencies match`,
+  };
+}
+
 function git(args, cwd) {
   const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
   if (result.status !== 0) {
     throw new Error(`git ${args.join(" ")} failed in ${cwd}: ${(result.stderr || "").trim()}`);
   }
   return (result.stdout || "").trim();
+}
+
+/** Raw stdout: porcelain status keeps its significant leading space. */
+function gitRaw(args, cwd) {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+  if (result.status !== 0) {
+    throw new Error(`git ${args.join(" ")} failed in ${cwd}: ${(result.stderr || "").trim()}`);
+  }
+  return result.stdout || "";
 }
 
 function baseEnv() {
@@ -412,12 +509,16 @@ function preflight() {
   });
 
   guard("no unexpected frontend worktree changes", () => {
-    const status = git(["status", "--porcelain", "--untracked-files=all"], FRONTEND_ROOT)
+    const status = gitRaw(["status", "--porcelain", "--untracked-files=all"], FRONTEND_ROOT)
       .split("\n")
       .filter(Boolean);
-    const offending = status.filter(
-      (line) => !line.replace(/^..\s+/, "").startsWith("tests/integration/p1-admin-browser/")
-    );
+    const allowedPrefixes = ["tests/integration/p1-admin-browser/", "tests/integration/p2-h/"];
+    const offending = status.filter((line) => {
+      let file = line.slice(3);
+      const arrow = file.indexOf(" -> ");
+      if (arrow >= 0) file = file.slice(arrow + 4);
+      return !allowedPrefixes.some((prefix) => file.startsWith(prefix));
+    });
     if (offending.length) throw new Error(offending.join(" | "));
     return status.length === 0 ? "clean" : `${status.length} integration path(s) only`;
   });
@@ -445,16 +546,12 @@ function preflight() {
 
   guard("backend release candidate is present and clean", () => {
     const head = git(["rev-parse", "HEAD"], BACKEND_DIR);
-    if (head !== EXPECTED.backendHead) throw new Error(head);
-    const branch = git(["rev-parse", "--abbrev-ref", "HEAD"], BACKEND_DIR);
-    if (git(["status", "--porcelain", "--untracked-files=all"], BACKEND_DIR)) {
-      throw new Error("backend worktree is not clean");
-    }
+    const clean = git(["status", "--porcelain", "--untracked-files=all"], BACKEND_DIR) === "";
     const packageSha = sha256File(path.join(BACKEND_DIR, "package.json"));
-    if (packageSha !== EXPECTED.backendPackageSha) throw new Error(`package.json ${packageSha}`);
     const lockSha = sha256File(path.join(BACKEND_DIR, "package-lock.json"));
-    if (lockSha !== EXPECTED.backendLockSha) throw new Error(`package-lock.json ${lockSha}`);
-    return `${branch} @ ${head.slice(0, 7)}, clean`;
+    const verdict = evaluateBackendIdentity({ head, clean, packageSha, lockSha });
+    if (!verdict.ok) throw new Error(verdict.detail);
+    return verdict.detail;
   });
 
   guard("frozen reference frontend is present and clean", () => {
@@ -467,12 +564,12 @@ function preflight() {
   });
 
   guard("local toolchain", () => {
-    if (!fs.existsSync(MONGOD)) throw new Error(`mongod missing at ${MONGOD}`);
+    const mongod = resolveMongoExecutable();
     if (!fs.existsSync(EDGE)) throw new Error(`Edge missing at ${EDGE}`);
     if (!fs.existsSync(NPM_CLI)) throw new Error(`npm CLI missing at ${NPM_CLI}`);
     const major = Number(process.versions.node.split(".")[0]);
     if (major !== 22) throw new Error(`Node ${process.version}; expected 22.x`);
-    return `Node ${process.versions.node}, mongod, npm and Edge present`;
+    return `Node ${process.versions.node}, MongoDB ${mongod.version}, npm and Edge present`;
   });
 
   const failed = results.filter((entry) => !entry.ok);
@@ -494,21 +591,18 @@ function scenarioNames(harnessSource) {
 }
 
 async function startMongo({ root, runKey, port }) {
+  const runtime = resolveMongoExecutable();
   const dbpath = path.join(root, `mongodb-${runKey}`);
+  assertIsolatedMongoConfig({ root, dbpath, port });
+  if (await canConnect(port, 300)) {
+    throw new Error(`refusing to reuse existing service on port ${port}; a disposable loopback port is required`);
+  }
   fs.mkdirSync(dbpath, { recursive: true });
   const logPath = path.join(root, `mongod-${runKey}.log`);
   const child = startProcess(
-    MONGOD,
+    runtime.executable,
     [
-      "--dbpath",
-      dbpath,
-      "--port",
-      String(port),
-      "--bind_ip",
-      "127.0.0.1",
-      "--replSet",
-      "p2hfix",
-      "--quiet",
+      ...buildMongoArgs({ dbpath, port, replSet: "p2hfix" }),
       "--logpath",
       logPath,
       "--logappend",
@@ -547,7 +641,7 @@ async function startMongo({ root, runKey, port }) {
     await admin.close();
   }
 
-  return { child, dbpath, uri: `mongodb://127.0.0.1:${port}` };
+  return { child, dbpath, uri: `mongodb://127.0.0.1:${port}`, version: runtime.version };
 }
 
 async function generateFixture({ root, runKey, backendCopy, uri }) {
@@ -750,6 +844,8 @@ async function executeRun({
   summary.stages.mongoPort = mongoPort;
 
   const mongo = await startMongo({ root, runKey, port: mongoPort });
+  summary.mongod = { version: mongo.version };
+  log(`mongod ${runKey}: MongoDB ${mongo.version} on 127.0.0.1:${mongoPort} (disposable replica set)`);
   let backend = null;
   let frontend = null;
   let profilesBefore = null;
@@ -951,8 +1047,226 @@ async function executeRun({
 /* Main                                                                */
 /* ------------------------------------------------------------------ */
 
+function runGateSelfTest() {
+  const okHashes = {
+    packageSha: EXPECTED.backendPackageSha,
+    lockSha: EXPECTED.backendLockSha,
+  };
+  const tempFile = path.join(os.tmpdir(), `p1-mongo-gate-selftest-${process.pid}.tmp`);
+  fs.writeFileSync(tempFile, "not a mongodb binary\n");
+  const mongoCases = [
+    {
+      name: "configured MongoDB executable accepted",
+      fn: () => resolveMongoExecutable(),
+      ok: true,
+    },
+    {
+      name: "missing MONGOD_BIN rejected",
+      fn: () => resolveMongoExecutable({ env: {} }),
+      ok: false,
+    },
+    {
+      name: "empty MONGOD_BIN rejected",
+      fn: () => resolveMongoExecutable({ env: { MONGOD_BIN: "   " } }),
+      ok: false,
+    },
+    {
+      name: "relative MONGOD_BIN rejected",
+      fn: () => resolveMongoExecutable({ env: { MONGOD_BIN: "mongod.exe" } }),
+      ok: false,
+    },
+    {
+      name: "nonexistent MongoDB executable rejected",
+      fn: () => resolveMongoExecutable({ env: { MONGOD_BIN: path.join(os.tmpdir(), "missing-mongod.exe") } }),
+      ok: false,
+    },
+    {
+      name: "directory as MONGOD_BIN rejected",
+      fn: () => resolveMongoExecutable({ env: { MONGOD_BIN: os.tmpdir() } }),
+      ok: false,
+    },
+    {
+      name: "non-MongoDB executable rejected",
+      fn: () => resolveMongoExecutable({ env: { MONGOD_BIN: process.execPath } }),
+      ok: false,
+    },
+    {
+      name: "non-executable file as MONGOD_BIN rejected",
+      fn: () => resolveMongoExecutable({ env: { MONGOD_BIN: tempFile } }),
+      ok: false,
+    },
+  ];
+  const isolationRoot = path.join(os.tmpdir(), `p1-mongo-isolation-${process.pid}`);
+  const cases = [
+    {
+      name: "verified backend 5f5bfbb accepted",
+      ok: true,
+      run: () => evaluateBackendIdentity({ head: EXPECTED.backendHead, clean: true, ...okHashes }),
+    },
+    {
+      name: "previous backend d86f5b9 rejected",
+      ok: false,
+      run: () =>
+        evaluateBackendIdentity({
+          head: "d86f5b9a56297ac64d154ca4755d8a64df5318bc",
+          clean: true,
+          ...okHashes,
+        }),
+    },
+    {
+      name: "unknown backend revision rejected",
+      ok: false,
+      run: () => evaluateBackendIdentity({ head: "c".repeat(40), clean: true, ...okHashes }),
+    },
+    {
+      name: "dirty backend worktree rejected",
+      ok: false,
+      run: () => evaluateBackendIdentity({ head: EXPECTED.backendHead, clean: false, ...okHashes }),
+    },
+    {
+      name: "backend package manifest drift rejected",
+      ok: false,
+      run: () =>
+        evaluateBackendIdentity({
+          head: EXPECTED.backendHead,
+          clean: true,
+          packageSha: "0".repeat(64),
+          lockSha: EXPECTED.backendLockSha,
+        }),
+    },
+    {
+      name: "backend lockfile drift rejected",
+      ok: false,
+      run: () =>
+        evaluateBackendIdentity({
+          head: EXPECTED.backendHead,
+          clean: true,
+          packageSha: EXPECTED.backendPackageSha,
+          lockSha: "0".repeat(64),
+        }),
+    },
+    ...mongoCases.map((entry) => ({
+      name: entry.name,
+      ok: entry.ok,
+      run: () => {
+        const result = entry.fn();
+        return {
+          ok: true,
+          detail: result && result.version ? `MongoDB ${result.version}` : "rejected",
+        };
+      },
+    })),
+    {
+      name: "isolated loopback Mongo config accepted",
+      ok: true,
+      run: () => ({
+        ok: assertIsolatedMongoConfig({
+          root: isolationRoot,
+          dbpath: path.join(isolationRoot, "db"),
+          port: 27018,
+        }),
+        detail: "loopback 127.0.0.1 non-27017 inside task root",
+      }),
+    },
+    {
+      name: "MongoDB port 27017 rejected",
+      ok: false,
+      run: () =>
+        assertIsolatedMongoConfig({
+          root: isolationRoot,
+          dbpath: path.join(isolationRoot, "db"),
+          port: 27017,
+        }),
+    },
+    {
+      name: "non-loopback bind rejected",
+      ok: false,
+      run: () =>
+        assertIsolatedMongoConfig({
+          root: isolationRoot,
+          dbpath: path.join(isolationRoot, "db"),
+          port: 27018,
+          bindIp: "0.0.0.0",
+        }),
+    },
+    {
+      name: "dbpath outside task root rejected",
+      ok: false,
+      run: () =>
+        assertIsolatedMongoConfig({
+          root: isolationRoot,
+          dbpath: path.join(os.tmpdir(), "outside-task-root-db"),
+          port: 27018,
+        }),
+    },
+    {
+      name: "MongoDB args pin loopback, replica set, port and dbpath",
+      ok: true,
+      run: () => {
+        const args = buildMongoArgs({
+          dbpath: path.join(isolationRoot, "db"),
+          port: 27018,
+          replSet: "p2hfix",
+        });
+        const ok =
+          args.includes("--bind_ip") &&
+          args[args.indexOf("--bind_ip") + 1] === "127.0.0.1" &&
+          args.includes("--replSet") &&
+          args[args.indexOf("--replSet") + 1] === "p2hfix" &&
+          args.includes("--port") &&
+          args[args.indexOf("--port") + 1] === "27018" &&
+          args.includes("--dbpath");
+        return { ok, detail: args.join(" ") };
+      },
+    },
+  ];
+
+  let failed = 0;
+  try {
+    for (const testCase of cases) {
+      let pass = false;
+      let detail = "";
+      try {
+        const result = testCase.run();
+        const ok = result && typeof result === "object" ? result.ok : Boolean(result);
+        pass = ok === testCase.ok;
+        detail = result && typeof result === "object" ? result.detail || "" : "";
+      } catch (error) {
+        const expectedFailure = testCase.ok === false;
+        pass = expectedFailure;
+        detail = error && error.message ? error.message : String(error);
+      }
+      if (!pass) {
+        failed += 1;
+        log(`FAIL ${testCase.name}${detail ? ` :: ${detail}` : ""}`);
+      } else {
+        log(`PASS ${testCase.name}${detail ? ` :: ${detail}` : ""}`);
+      }
+    }
+  } finally {
+    try {
+      fs.rmSync(tempFile, { force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+  log(`gate self-test: ${cases.length - failed}/${cases.length}`);
+  return failed ? 1 : 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Main                                                                */
+/* ------------------------------------------------------------------ */
+
 async function main() {
   const args = process.argv.slice(2);
+  const modeIndex = args.indexOf("--mode");
+  const mode = modeIndex >= 0 ? String(args[modeIndex + 1] || "") : "run";
+  if (mode === "gate-self-test") return runGateSelfTest();
+  if (mode !== "run" && mode !== "preflight") {
+    logError(`unknown --mode ${mode || "(missing)"}; expected run, preflight or gate-self-test`);
+    return 10;
+  }
   const keep = args.includes("--keep");
   const onlyIndex = args.indexOf("--run");
   const only = onlyIndex >= 0 ? String(args[onlyIndex + 1] || "").toUpperCase() : "";
@@ -971,12 +1285,16 @@ async function main() {
     return 10;
   }
 
+  if (mode === "preflight") return 0;
+
   const scenarioList = scenarioNames(fs.readFileSync(HARNESS, "utf8"));
   if (scenarioList.length !== 36) {
     logError(`\nPREFLIGHT FAILED: harness declares ${scenarioList.length} scenarios, expected 36`);
     return 10;
   }
   log(`harness scenarios: ${scenarioList.length}`);
+  const mongod = resolveMongoExecutable();
+  log(`mongod: MongoDB ${mongod.version} configured via ${MONGOD_BIN_ENV}`);
 
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const root = path.join(TEMP_BASE, `p2h-fixture-${stamp}-${crypto.randomBytes(3).toString("hex")}`);
@@ -989,6 +1307,7 @@ async function main() {
   const report = {
     startedAt: new Date().toISOString(),
     preflightChecks: gate.length,
+    mongod: { version: mongod.version },
     runs: [],
     fingerprint: null,
     ok: false,
@@ -1156,4 +1475,14 @@ if (require.main === module) {
     });
 }
 
-module.exports = { main, preflight, scenarioNames, EXPECTED, DELIVERY_FILES };
+module.exports = {
+  main,
+  preflight,
+  scenarioNames,
+  EXPECTED,
+  DELIVERY_FILES,
+  MONGOD_BIN_ENV,
+  resolveMongoExecutable,
+  evaluateBackendIdentity,
+  runGateSelfTest,
+};

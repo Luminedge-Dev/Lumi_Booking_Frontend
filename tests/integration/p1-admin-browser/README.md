@@ -24,9 +24,16 @@ Nothing here is part of the ordinary unit-test inventory. The five files are
 ## Requirements
 
 - Node.js **22.x** (verified with v22.23.1), npm 10.x.
-- MongoDB server binaries with `mongod` at
-  `C:\Program Files\MongoDB\Server\8.0\bin\mongod.exe` (no service is used; a
-  throwaway instance is started on a free loopback port).
+- MongoDB server binaries supplied explicitly through the shared runner
+  contract: set the `MONGOD_BIN` environment variable to an **absolute path**
+  to a `mongod` executable. The runner requires the variable, checks that the
+  file exists and is a runnable MongoDB server (via `--version`), records the
+  reported version, and refuses to fall back to `PATH`, an existing service,
+  a hardcoded developer path or an automatic download. Locally verified with
+  MongoDB **8.2.6** (historical baseline was 8.0.32; this does not assert
+  production MongoDB compatibility). No service is used; a task-owned
+  disposable instance is started on a free loopback port with a task-owned
+  dbpath, bound only to `127.0.0.1`, never port 27017.
 - Microsoft Edge at
   `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe` (the harness
   default; overridable through `P1G_EDGE` if the harness is run by hand).
@@ -53,22 +60,31 @@ The entry gate verifies, before any install or process start:
 - accepted artifact hashes: `next.config.js`, the image-policy suite,
   `src/lib/config.ts`, the API-origin suite, and both dependency manifests;
 - 48 `page.tsx` files, 17 permanent suites, 3 support modules;
-- no tracked-file modification outside this directory;
-- backend HEAD `d86f5b9`, clean, with matching manifests;
+- no tracked-file modification outside the integration directories
+  (`tests/integration/p1-admin-browser/` and `tests/integration/p2-h/`);
+- backend HEAD `5f5bfbb` (P3-FAST-01 CORS preflight caching corrective,
+  parent `d86f5b9`; only `app.js` and `tests/hotfix/fix-cors-patch.test.js`
+  changed; dependency manifests unchanged), clean, with matching manifests;
 - frozen reference HEAD `cfae255`, clean;
 - the preserved harness hash.
 
 Run it from the canonical repository:
 
 ```bash
+# one-time / per-shell: explicit absolute MongoDB server executable
+# PowerShell: $env:MONGOD_BIN = "C:\path\to\mongod.exe"
+# bash:       export MONGOD_BIN=/path/to/mongod
+
 node tests/integration/p1-admin-browser/run.cjs
 ```
 
 Options:
 
 ```bash
-node tests/integration/p1-admin-browser/run.cjs --run A   # one execution
-node tests/integration/p1-admin-browser/run.cjs --keep    # keep the evidence tree
+node tests/integration/p1-admin-browser/run.cjs --mode preflight      # entry gate only
+node tests/integration/p1-admin-browser/run.cjs --mode gate-self-test # focused identity/Mongo tests
+node tests/integration/p1-admin-browser/run.cjs --run A               # one execution
+node tests/integration/p1-admin-browser/run.cjs --keep                # keep the evidence tree
 ```
 
 Exit codes: `0` both runs passed; `10` entry gate failed; `11` setup failed
@@ -112,7 +128,15 @@ The generator delegates every check to the backend's own
 Each run gets a new database name and a new `--dbpath`; the database is dropped
 and the directory removed afterwards. The runner strips inherited
 `MONGODB_URI`, `SMTP_*`, `EMAIL`, `APP_PASS`, `JWT_*`, `CORS_ORIGINS`,
-`VERCEL`, `NETLIFY` and `BOOKING_FROZEN` from every child environment.
+`VERCEL`, `NETLIFY` and `BOOKING_FROZEN` from every child environment. It
+never silently connects to an existing database: the selected port is free,
+the executable is the explicitly supplied `MONGOD_BIN`, and the runner records
+the reported MongoDB server version (`report.mongod.version`).
+
+Focused `--mode gate-self-test` validates the accepted backend identity,
+rejects the previous/unknown/dirty revisions and dependency drift, tests
+missing/relative/directory/invalid `MONGOD_BIN` paths, and checks loopback,
+non-27017 port, task-root dbpath and replica-set argument safeguards.
 
 ## Network isolation boundaries
 
@@ -215,8 +239,8 @@ contains only reusable code and this documentation.
 - The original fixture bytes were never retained; this is a deterministic
   **equivalent**, not a historical copy (`LUM-I83`).
 - The browser process is outside the Node outbound guard.
-- The runner is Windows-oriented (fixed `mongod` and Edge paths); the harness it
-  drives is not.
+- The runner is Windows-oriented (Edge path is fixed; MongoDB executable is
+  the explicit `MONGOD_BIN` contract, not a hardcoded path).
 - Nothing here verifies a deployed environment, the Netlify image CDN, or real
   email delivery. `LUM-I29`, `LUM-I39`, `LUM-I49`, `LUM-I74`, `LUM-I82` and
   `Q-B` remain open.

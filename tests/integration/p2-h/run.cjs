@@ -17,18 +17,18 @@
  *                               dirty or candidate worktree.
  *   --mode gate-self-test       pure, read-only lifecycle-gate predicate simulations
  *   --mode orchestrate-self-test pure stage-accounting / failure-propagation self-test
+ *   --mode infra-self-test      focused hosted-origin and MongoDB-contract self-tests
+ *   --mode mongo-runtime-self-test  guarded disposable MongoDB startup/primary/cleanup proof
  *
- * Entry-gate lifecycle (P2-H-B-C1, LUM-I86; P2-H-B-C2):
+ * Entry-gate lifecycle (P2-H-B-C1/C2/C3, LUM-I86/LUM-I88/I89/I90):
  *   baseline             HEAD == 682dc30 (the committed P2-H-A revision), clean tree.
  *   candidate            index clean, no untracked files; all committed changes
- *                        since 682dc30 (if any) and all unstaged changes are
- *                        limited to run.cjs + README.md. Covers review of the
- *                        first corrective at 682dc30 and an uncommitted successor
- *                        corrective on top of an already committed corrective.
- *                        Not final acceptance; `--mode all` refuses it.
+ *                        since 682dc30 (if any) and all unstaged changes are limited
+ *                        to the authorised P2-H and P1 integration infrastructure
+ *                        paths. Not final acceptance; `--mode all` refuses it.
  *   committed-corrective HEAD descends from 682dc30, worktree clean, and every path
- *                        touched by the corrective commits is one of run.cjs or
- *                        README.md. Final acceptance.
+ *                        touched by the corrective commits is one of the authorised
+ *                        integration infrastructure paths. Final acceptance.
  *
  * Exit codes: 0 ok, 10 entry gate, 11 setup/build, 12 browser run, 13 services,
  *             14 verification stage (tsc/lint/regression/P1/integrity),
@@ -56,7 +56,8 @@ const FIXTURE = path.join(HERE, "fixture.cjs");
 const PROXY = path.join(HERE, "fault-proxy.cjs");
 const HARNESS = path.join(HERE, "verify-p2h-browser.js");
 const SERVICES = path.join(HERE, "verify-p2h-services.cjs");
-const MONGOD = "C:\\Program Files\\MongoDB\\Server\\8.0\\bin\\mongod.exe";
+const MONGOD_BIN_ENV = "MONGOD_BIN";
+const MONGOD_PROBE_TIMEOUT_MS = 15000;
 const EDGE = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
 const NPM_CLI = path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
 
@@ -97,8 +98,10 @@ const AUTHORISED_FILES = [
   "README.md",
 ];
 
-/* The only tracked paths the Q-J corrective may change. */
+/* The tracked integration infrastructure paths the authorised correctives may change. */
 const CORRECTIVE_PATHS = Object.freeze([
+  "tests/integration/p1-admin-browser/README.md",
+  "tests/integration/p1-admin-browser/run.cjs",
   "tests/integration/p2-h/README.md",
   "tests/integration/p2-h/run.cjs",
 ]);
@@ -114,9 +117,9 @@ const P2H_IMMUTABLE_HASHES = Object.freeze({
 const P1_INTEGRATION_HASHES = Object.freeze({
   "verify-p1g-browser.js": "7946EC8AFB03DF326DF0CE4050AC1BBA2B674FACF6FB48EEC3A9583889B4DA6B",
   "fixture.cjs": "1C7300E834C81677E9847859B35903CFE45DBBB8EC3D369E7EC6E6BCAB9F3AA4",
-  "run.cjs": "3EB74DC7F6DB901E63181DE9D67818FB5946693BF8099D41088A3DFB8EADB678",
+  "run.cjs": "4579DE01A65A72A7062F1AB0B43FC576FE896CFB848AA3F87C040BF9078B249B",
   "outbound-guard.cjs": "E9CA93D402890C528066C4B66BF8329434B0AFF3436E4E38D3D12EEC28134F0F",
-  "README.md": "C106D82F8BCFAAE042B30E67475295AAAAA3E0E4AB0C357584D0DA9C28406174",
+  "README.md": "D0E07A845B5A13F781E4B2DB439D6E7DBB24FD2748ED76666734D7D83A729106",
 });
 
 const PROTECTED_PAIRS = Object.freeze([
@@ -649,13 +652,93 @@ function evaluateEntryGate(facts) {
 /* Disposable MongoDB                                                   */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Shared integration-runner MongoDB executable contract (LUM-I89).
+ * Both the P1 and P2-H runners require an explicit absolute MONGOD_BIN path,
+ * verify that the file is runnable and reports a MongoDB server version, and
+ * never fall back to PATH, a developer-specific home directory, an existing
+ * service/database, or an automatic download.
+ */
+function resolveMongoExecutable({ env = process.env, timeoutMs = MONGOD_PROBE_TIMEOUT_MS } = {}) {
+  const raw = env[MONGOD_BIN_ENV];
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new Error(`${MONGOD_BIN_ENV} is required: set it to an explicit absolute mongod executable path`);
+  }
+  const supplied = raw.trim();
+  if (!path.isAbsolute(supplied)) {
+    throw new Error(`${MONGOD_BIN_ENV} must be an absolute path, got: ${supplied}`);
+  }
+  const executable = path.resolve(supplied);
+  let stat;
+  try {
+    stat = fs.statSync(executable);
+  } catch {
+    throw new Error(`${MONGOD_BIN_ENV} executable not found: ${executable}`);
+  }
+  if (!stat.isFile()) {
+    throw new Error(`${MONGOD_BIN_ENV} path is not a file: ${executable}`);
+  }
+  const probe = spawnSync(executable, ["--version"], {
+    encoding: "utf8",
+    timeout: timeoutMs,
+    windowsHide: true,
+  });
+  if (probe.error) {
+    throw new Error(`${MONGOD_BIN_ENV} executable could not be run (${executable}): ${probe.error.message}`);
+  }
+  if (probe.status !== 0) {
+    throw new Error(`${MONGOD_BIN_ENV} --version exited ${probe.status}: ${executable}`);
+  }
+  const output = `${probe.stdout || ""}\n${probe.stderr || ""}`;
+  const match = output.match(/db version v(\d+\.\d+\.\d+)/i);
+  if (!match) {
+    throw new Error(`${MONGOD_BIN_ENV} is not a MongoDB server binary (no "db version vX.Y.Z" output): ${executable}`);
+  }
+  return { executable, version: match[1] };
+}
+
+function buildMongoArgs({ dbpath, port, replSet }) {
+  return [
+    "--dbpath",
+    dbpath,
+    "--port",
+    String(port),
+    "--bind_ip",
+    "127.0.0.1",
+    "--replSet",
+    replSet,
+    "--quiet",
+  ];
+}
+
+function assertIsolatedMongoConfig({ root, dbpath, port, bindIp = "127.0.0.1" }) {
+  if (bindIp !== "127.0.0.1") {
+    throw new Error(`mongod bind address must be loopback 127.0.0.1, got ${bindIp}`);
+  }
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || port === 27017) {
+    throw new Error(`refusing non-isolated mongod port: ${port}`);
+  }
+  const rootResolved = path.resolve(root);
+  const dbResolved = path.resolve(dbpath);
+  if (!(dbResolved === rootResolved || dbResolved.startsWith(rootResolved + path.sep))) {
+    throw new Error(`mongod dbpath must stay inside the task temp root: ${dbpath}`);
+  }
+  return true;
+}
+
 async function startMongo({ root, label }) {
-  const port = await freePort();
+  const runtime = resolveMongoExecutable();
+  let port = await freePort();
+  while (port === 27017) port = await freePort();
   const dbpath = path.join(root, `mongo-${label}`);
+  assertIsolatedMongoConfig({ root, dbpath, port });
+  if (await canConnect(port, 300)) {
+    throw new Error(`refusing to reuse existing service on port ${port}; a disposable loopback port is required`);
+  }
   fs.mkdirSync(dbpath, { recursive: true });
   const child = startProcess(
-    MONGOD,
-    ["--dbpath", dbpath, "--port", String(port), "--bind_ip", "127.0.0.1", "--replSet", "p2h", "--quiet"],
+    runtime.executable,
+    buildMongoArgs({ dbpath, port, replSet: "p2h" }),
     { cwd: root, env: baseEnv(), logPath: path.join(root, `mongod-${label}.log`) }
   );
   await waitForPort(port, 30000, "mongod");
@@ -682,7 +765,7 @@ async function startMongo({ root, label }) {
     await new Promise((r) => setTimeout(r, 400));
   }
   await client.close();
-  return { child, port, dbpath, uri: `mongodb://127.0.0.1:${port}` };
+  return { child, port, dbpath, uri: `mongodb://127.0.0.1:${port}`, version: runtime.version };
 }
 
 async function stopMongo(mongo) {
@@ -856,6 +939,211 @@ function countInBuild(buildDir, needle) {
   };
   walk(buildDir);
   return { files, hits };
+}
+
+/* ------------------------------------------------------------------ */
+/* Hosted-build API-origin verification (LUM-I88)                      */
+/* ------------------------------------------------------------------ */
+
+const PROHIBITED_LOOPBACK_RE =
+  /https?:\/\/(?:localhost(?:\.[a-z0-9-]+)*\.?|(?:[a-z0-9-]+\.)+localhost|(?:[a-z0-9-]+\.)+local|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[(?:::1|::|::ffff:[0-9a-f:.]+\]))/gi;
+
+/*
+ * Compiled src/lib/config.ts resolveApiBase() shape (Next.js
+ * NEXT_PUBLIC_API_BASE_URL is inlined as a literal):
+ *
+ *   let x,b="<origin>",c=!!(b&&b.trim()),d=!!(process.env.NETLIFY||...);
+ *   if(!c){if(d||!c)throw Error("Missing required environment variable:
+ *   NEXT_PUBLIC_API_BASE_URL....");return"http://localhost:5000"}...
+ *
+ * The fallback is reachable only when the inlined origin literal b is empty.
+ * Requiring b === expected HTTPS origin, c === !!(b && b.trim()) and the exact
+ * return inside if(!c) proves that the development fallback is dead code in a
+ * valid hosted build. Any other loopback string remains a failure.
+ */
+const COMPILED_CONFIG_FALLBACK_RE =
+  /([A-Za-z_$][\w$]*)="([^"]+)",([A-Za-z_$][\w$]*)=!!\(\1&&\1\.trim\(\)\),[A-Za-z_$][\w$]*=!!\((?:process|[A-Za-z_$][\w$]*)\.env\.NETLIFY\|\|(?:process|[A-Za-z_$][\w$]*)\.env\.VERCEL\|\|(?:process|[A-Za-z_$][\w$]*)\.env\.HOSTED_BUILD\);if\(!\3\)\{if\([^)]*\)throw Error\("Missing required environment variable: NEXT_PUBLIC_API_BASE_URL\.[^"]*"\);return"http:\/\/localhost:5000"\}/g;
+
+function findLoopbackOrigins(text) {
+  PROHIBITED_LOOPBACK_RE.lastIndex = 0;
+  const found = [];
+  let match;
+  while ((match = PROHIBITED_LOOPBACK_RE.exec(text))) {
+    found.push({ index: match.index, raw: match[0] });
+  }
+  return found;
+}
+
+function compiledConfigFallbackIndices(text, origin) {
+  const indices = new Set();
+  COMPILED_CONFIG_FALLBACK_RE.lastIndex = 0;
+  let match;
+  while ((match = COMPILED_CONFIG_FALLBACK_RE.exec(text))) {
+    if (match[2] !== origin) continue;
+    const offset = match[0].lastIndexOf('return"http://localhost:5000"');
+    if (offset >= 0) {
+      indices.add(match.index + offset + 'return"'.length);
+    }
+  }
+  return indices;
+}
+
+/**
+ * Recognise only exact, documented inert framework/library defaults that are
+ * not the application's resolved API base. This is deliberately narrow: an
+ * arbitrary "http://localhost" string never matches.
+ */
+function classifyInertFrameworkLoopback(relPath, text, index) {
+  const rel = relPath.replace(/\\/g, "/");
+
+  if (rel === "server/app/api/auth/[...nextauth]/route.js") {
+    const snippet = 'new URL("http://localhost:3000/api/auth")';
+    const pos = text.indexOf(snippet);
+    if (pos >= 0 && index === pos + snippet.indexOf("http://localhost")) {
+      return "nextauth-default";
+    }
+  }
+
+  if (text.includes("FormData field is too deeply nested") && text.includes("ERR_BAD_RESPONSE")) {
+    for (const snippet of [
+      'window.location.href||"http://localhost"',
+      '?"http://localhost":',
+    ]) {
+      let pos = text.indexOf(snippet);
+      while (pos >= 0) {
+        if (index === pos + snippet.indexOf("http://localhost")) {
+          return "axios-internal-fallback";
+        }
+        pos = text.indexOf(snippet, pos + 1);
+      }
+    }
+  }
+
+  if (rel === "server/src/middleware.js" && text.includes("getTestReqInfo")) {
+    const snippet = "http://localhost:${";
+    let pos = text.indexOf(snippet);
+    while (pos >= 0) {
+      if (index === pos) return "next-internal-test-proxy";
+      pos = text.indexOf(snippet, pos + 1);
+    }
+  }
+
+  return null;
+}
+
+function validateHostedBuildOrigin(origin) {
+  if (typeof origin !== "string" || !origin.trim()) return "missing hosted API origin";
+  let parsed;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return `invalid hosted API origin: ${origin}`;
+  }
+  if (parsed.protocol !== "https:") return `invalid hosted API origin (https required): ${origin}`;
+  if (parsed.username || parsed.password) return `invalid hosted API origin (credentials): ${origin}`;
+  if (parsed.pathname !== "/" || parsed.search || parsed.hash) {
+    return `invalid hosted API origin (must be a pure origin): ${origin}`;
+  }
+  if (findLoopbackOrigins(`${parsed.origin}/`).length > 0) {
+    return `invalid hosted API origin (loopback prohibited): ${origin}`;
+  }
+  return null;
+}
+
+/**
+ * Verify a built hosted frontend without treating inert compiled development
+ * fallbacks as active API origins. Every prohibited loopback occurrence must be
+ * either the structurally verified dead config fallback (active origin literal
+ * is the expected HTTPS origin) or one of the exact framework/library defaults
+ * above; every other occurrence fails the build verification.
+ */
+function verifyHostedBuild({ buildDir, origin }) {
+  const originProblem = validateHostedBuildOrigin(origin);
+  if (originProblem) {
+    return {
+      ok: false,
+      detail: originProblem,
+      origin: origin || null,
+      originFiles: 0,
+      originHits: 0,
+      configResolvers: 0,
+      inert: [],
+      active: [],
+    };
+  }
+  let originFiles = 0;
+  let originHits = 0;
+  let configResolvers = 0;
+  const inert = [];
+  const active = [];
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!TEXT_BUILD_EXTENSIONS.has(path.extname(entry.name))) continue;
+      let text;
+      try {
+        text = fs.readFileSync(full, "utf8");
+      } catch {
+        continue;
+      }
+      const rel = path.relative(buildDir, full).replace(/\\/g, "/");
+      const count = text.split(origin).length - 1;
+      if (count > 0) {
+        originFiles += 1;
+        originHits += count;
+      }
+      const configIndices = compiledConfigFallbackIndices(text, origin);
+      if (configIndices.size > 0) configResolvers += 1;
+      for (const occurrence of findLoopbackOrigins(text)) {
+        if (configIndices.has(occurrence.index)) {
+          inert.push({ file: rel, kind: "config-development-fallback", value: "http://localhost:5000" });
+          continue;
+        }
+        const frameworkKind = classifyInertFrameworkLoopback(rel, text, occurrence.index);
+        if (frameworkKind) {
+          inert.push({ file: rel, kind: frameworkKind, value: occurrence.raw });
+          continue;
+        }
+        active.push({ file: rel, kind: "active-or-uncertified-loopback", value: occurrence.raw });
+      }
+    }
+  };
+  walk(buildDir);
+
+  const ok = active.length === 0 && originFiles > 0 && configResolvers > 0;
+  let detail;
+  if (!ok) {
+    if (originFiles === 0) detail = `hosted API origin absent from build: ${origin}`;
+    else if (configResolvers === 0) detail = `verified compiled API-origin resolver with ${origin} not found`;
+    else {
+      detail = `active or uncertified loopback origin(s) in hosted build: ${active
+        .slice(0, 3)
+        .map((entry) => `${entry.file}:${entry.value}`)
+        .join(", ")}`;
+    }
+  } else {
+    detail = `${originFiles} origin files; ${configResolvers} verified resolver(s); ${inert.length} inert fallback(s); 0 active loopback origins`;
+  }
+  return {
+    ok,
+    detail,
+    origin,
+    originFiles,
+    originHits,
+    configResolvers,
+    inert,
+    active,
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -1272,14 +1560,11 @@ async function stageBuildHosted(ctx) {
   if (built.code !== 0) return { ok: false, exit: 11, detail: `hosted build exit ${built.code}` };
   const routes = parseBuildRoutes(built.logPath);
   const scan = countInBuild(path.join(ctx.hostedCopy, ".next"), origin);
-  const loopback = countInBuild(path.join(ctx.hostedCopy, ".next"), "http://127.0.0.1");
-  const localhost = countInBuild(path.join(ctx.hostedCopy, ".next"), "http://localhost");
-  ctx.hostedBuild = { origin, routes, scan, loopback, localhost };
+  const hostedOrigin = verifyHostedBuild({ buildDir: path.join(ctx.hostedCopy, ".next"), origin });
+  ctx.hostedBuild = { origin, routes, scan, hostedOrigin };
   if (scan.hits === 0) return { ok: false, exit: 11, detail: "synthetic HTTPS origin absent from hosted build" };
-  if (loopback.hits > 0 || localhost.hits > 0) {
-    return { ok: false, exit: 11, detail: `loopback origin in hosted build (${loopback.hits}/${localhost.hits})` };
-  }
-  return { ok: true, detail: `${routes.total} routes; synthetic origin in ${scan.files} files; 0 loopback` };
+  if (!hostedOrigin.ok) return { ok: false, exit: 11, detail: hostedOrigin.detail };
+  return { ok: true, detail: `${routes.total} routes; synthetic origin in ${scan.files} files; ${hostedOrigin.configResolvers} verified resolver(s); ${hostedOrigin.inert.length} inert fallback(s); 0 active loopback origins` };
 }
 
 async function stageTypecheck(ctx) {
@@ -1300,7 +1585,10 @@ async function stageLint(ctx) {
 
 async function stageMongo(ctx) {
   ctx.mongo = await startMongo({ root: ctx.root, label: `main-${Date.now()}` });
-  return { ok: true, detail: `disposable replica set on 127.0.0.1:${ctx.mongo.port}` };
+  return {
+    ok: true,
+    detail: `disposable replica set on 127.0.0.1:${ctx.mongo.port} (MongoDB ${ctx.mongo.version})`,
+  };
 }
 
 async function stageFixture(ctx) {
@@ -1689,7 +1977,7 @@ function runGateSelfTest() {
   const cases = [
     { name: "baseline accepted", facts: syntheticGateFacts(), ok: true, mode: "baseline", finalAcceptance: true },
     {
-      name: "candidate accepted (two authorised unstaged paths)",
+      name: "candidate accepted (authorised unstaged paths)",
       facts: syntheticGateFacts({ status: { staged: [], unstaged: corrective, untracked: [] } }),
       ok: true,
       mode: "candidate",
@@ -1995,6 +2283,260 @@ async function runOrchestrateSelfTest() {
 }
 
 /* ------------------------------------------------------------------ */
+/* Focused infrastructure self-tests (P2-H-B-C3)                       */
+/* ------------------------------------------------------------------ */
+
+function compiledConfigFixture(origin) {
+  return `97037:(a,b,c)=>{"use strict";c.d(b,{t:()=>d});let d=function(){let a,b="${origin}",c=!!(b&&b.trim()),d=!!(process.env.NETLIFY||process.env.VERCEL||process.env.HOSTED_BUILD);if(!c){if(d||!c)throw Error("Missing required environment variable: NEXT_PUBLIC_API_BASE_URL. A valid HTTPS API origin must be configured for production deployment.");return"http://localhost:5000"}let e=String(b).trim();try{a=new URL(e)}catch{throw Error("Invalid NEXT_PUBLIC_API_BASE_URL")}return a}};`;
+}
+
+function writeBuildFixture(root, name, files) {
+  const buildDir = path.join(root, name, ".next");
+  fs.mkdirSync(buildDir, { recursive: true });
+  for (const [rel, text] of Object.entries(files)) {
+    const target = path.join(buildDir, rel);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, text);
+  }
+  return buildDir;
+}
+
+function runInfraSelfTest() {
+  const ORIGIN = "https://api.example.test";
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "p2h-infra-selftest-"));
+  const tempFile = path.join(root, "not-a-mongod.tmp");
+  fs.writeFileSync(tempFile, "not a mongodb binary\n");
+  const isolationRoot = path.join(root, "mongo-isolation");
+  fs.mkdirSync(isolationRoot, { recursive: true });
+
+  const cases = [];
+  const add = (name, fn, expectedOk = true) => cases.push({ name, fn, expectedOk });
+  const verifyCase = (name, files, origin = ORIGIN, expectedOk = true) => {
+    add(name, () => {
+      const buildDir = writeBuildFixture(root, name.replace(/[^a-z0-9]+/gi, "-").toLowerCase(), files);
+      return verifyHostedBuild({ buildDir, origin });
+    }, expectedOk);
+  };
+
+  verifyCase("valid hosted HTTPS origin with inert compiled development fallback passes", {
+    "server/app/login/page.js": compiledConfigFixture(ORIGIN),
+  });
+
+  verifyCase("valid hosted build with known inert framework fallbacks passes", {
+    "server/app/login/page.js": compiledConfigFixture(ORIGIN),
+    "server/app/api/auth/[...nextauth]/route.js":
+      'b.default=function(a){var b;let c=new URL("http://localhost:3000/api/auth");return new URL(null!=(b=a)?b:c)}',
+    "server/chunks/4790.js":
+      'const msg="FormData field is too deeply nested"; const code="ERR_BAD_RESPONSE"; const aR=aN&&window.location.href||"http://localhost"; const M=new URL(L,z?"http://localhost":aS.hasBrowserEnv?aS.origin:void 0);',
+    "server/src/middleware.js":
+      'async function h(a,b){let c=(0,e.getTestReqInfo)(b,f);if(!c)return a(b);let{testData:h,proxyPort:i}=c;return a(`http://localhost:${i}`,{next:{internal:true}})}',
+  });
+
+  verifyCase("active localhost API origin fails", {
+    "server/app/login/page.js": compiledConfigFixture("http://localhost:5000"),
+  }, ORIGIN, false);
+
+  verifyCase("active 127.0.0.1 API origin fails", {
+    "server/app/login/page.js": compiledConfigFixture(ORIGIN),
+    "static/chunks/active-app.js": 'const base="http://127.0.0.1:5000";',
+  }, ORIGIN, false);
+
+  verifyCase("active localhost API origin outside resolver fails", {
+    "server/app/login/page.js": compiledConfigFixture(ORIGIN),
+    "static/chunks/active-app.js": 'const base="http://localhost:5000";',
+  }, ORIGIN, false);
+
+  for (const badOrigin of [
+    "http://[::1]:5000",
+    "http://0.0.0.0:5000",
+    "http://127.0.0.2:5000",
+    "http://localhost.:5000",
+    "http://api.localhost:5000",
+    "http://foo.local:5000",
+  ]) {
+    verifyCase(`other prohibited loopback origin fails (${badOrigin})`, {
+      "server/app/login/page.js": compiledConfigFixture(ORIGIN),
+      "static/chunks/active-app.js": `const base="${badOrigin}";`,
+    }, ORIGIN, false);
+  }
+
+  verifyCase("missing hosted API origin fails", {
+    "server/app/login/page.js": compiledConfigFixture(""),
+  }, ORIGIN, false);
+
+  add("empty hosted build fails", () => {
+    const buildDir = path.join(root, "empty-build", ".next");
+    fs.mkdirSync(buildDir, { recursive: true });
+    return verifyHostedBuild({ buildDir, origin: ORIGIN });
+  }, false);
+
+  add("invalid hosted API origin (http scheme) fails", () => {
+    const buildDir = writeBuildFixture(root, "invalid-scheme", {
+      "server/app/login/page.js": compiledConfigFixture(ORIGIN),
+    });
+    return verifyHostedBuild({ buildDir, origin: "http://api.example.test" });
+  }, false);
+
+  add("invalid hosted API origin (malformed) fails", () => {
+    const buildDir = writeBuildFixture(root, "invalid-url", {
+      "server/app/login/page.js": compiledConfigFixture(ORIGIN),
+    });
+    return verifyHostedBuild({ buildDir, origin: "not a url" });
+  }, false);
+
+  verifyCase("development fallback outside verified dead branch fails", {
+    "server/app/login/page.js": compiledConfigFixture(ORIGIN),
+    "static/chunks/extra-fallback.js": 'const fallback="http://localhost:5000";',
+  }, ORIGIN, false);
+
+  verifyCase("altered NextAuth loopback URL fails", {
+    "server/app/login/page.js": compiledConfigFixture(ORIGIN),
+    "server/app/api/auth/[...nextauth]/route.js": 'const c=new URL("http://localhost:3000/evil");',
+  }, ORIGIN, false);
+
+  verifyCase("active loopback beside valid config resolver in same file fails", {
+    "server/app/login/page.js": `${compiledConfigFixture(ORIGIN)}const leak="http://127.0.0.1:5000";`,
+  }, ORIGIN, false);
+
+  add("configured MongoDB executable accepted", () => resolveMongoExecutable());
+  add("missing MONGOD_BIN rejected", () => resolveMongoExecutable({ env: {} }), false);
+  add("empty MONGOD_BIN rejected", () => resolveMongoExecutable({ env: { MONGOD_BIN: "  " } }), false);
+  add("relative MONGOD_BIN rejected", () => resolveMongoExecutable({ env: { MONGOD_BIN: "mongod.exe" } }), false);
+  add(
+    "nonexistent MongoDB executable rejected",
+    () => resolveMongoExecutable({ env: { MONGOD_BIN: path.join(root, "missing-mongod.exe") } }),
+    false
+  );
+  add("directory as MONGOD_BIN rejected", () => resolveMongoExecutable({ env: { MONGOD_BIN: root } }), false);
+  add("non-MongoDB executable rejected", () => resolveMongoExecutable({ env: { MONGOD_BIN: process.execPath } }), false);
+  add("non-executable file as MONGOD_BIN rejected", () => resolveMongoExecutable({ env: { MONGOD_BIN: tempFile } }), false);
+  add("isolated loopback Mongo config accepted", () =>
+    assertIsolatedMongoConfig({ root: isolationRoot, dbpath: path.join(isolationRoot, "db"), port: 27018 })
+  );
+  add("MongoDB port 27017 rejected", () =>
+    assertIsolatedMongoConfig({ root: isolationRoot, dbpath: path.join(isolationRoot, "db"), port: 27017 }),
+    false
+  );
+  add("non-loopback bind rejected", () =>
+    assertIsolatedMongoConfig({ root: isolationRoot, dbpath: path.join(isolationRoot, "db"), port: 27018, bindIp: "0.0.0.0" }),
+    false
+  );
+  add("dbpath outside task root rejected", () =>
+    assertIsolatedMongoConfig({
+      root: isolationRoot,
+      dbpath: path.join(os.tmpdir(), "p2h-outside-db"),
+      port: 27018,
+    }),
+    false
+  );
+  add("MongoDB args pin loopback, replica set, port and dbpath", () => {
+    const args = buildMongoArgs({ dbpath: path.join(isolationRoot, "db"), port: 27018, replSet: "p2h" });
+    const ok =
+      args.includes("--bind_ip") &&
+      args[args.indexOf("--bind_ip") + 1] === "127.0.0.1" &&
+      args.includes("--replSet") &&
+      args[args.indexOf("--replSet") + 1] === "p2h" &&
+      args.includes("--port") &&
+      args[args.indexOf("--port") + 1] === "27018" &&
+      args.includes("--dbpath");
+    return { ok, detail: args.join(" ") };
+  });
+
+  let failed = 0;
+  try {
+    for (const testCase of cases) {
+      let pass = false;
+      let detail = "";
+      try {
+        const result = testCase.fn();
+        const actualOk = Boolean(result && typeof result === "object" && "ok" in result ? result.ok : result);
+        pass = actualOk === testCase.expectedOk;
+        if (result && typeof result === "object") {
+          if (result.detail) detail = result.detail;
+          else if (result.version) detail = `MongoDB ${result.version}`;
+        }
+      } catch (error) {
+        pass = testCase.expectedOk === false;
+        detail = error && error.message ? error.message : String(error);
+      }
+      if (!pass) failed += 1;
+      log(`${pass ? "PASS" : "FAIL"} ${testCase.name}${detail ? ` :: ${detail}` : ""}`);
+    }
+  } finally {
+    try {
+      fs.rmSync(root, { recursive: true, force: true });
+    } catch {
+      /* ignored */
+    }
+  }
+  log(`infra self-test: ${cases.length - failed}/${cases.length}`);
+  return failed ? 1 : 0;
+}
+
+async function runMongoRuntimeSelfTest() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "p2h-mongo-runtime-selftest-"));
+  let mongo = null;
+  try {
+    const runtime = resolveMongoExecutable();
+    log(`configured MongoDB: ${runtime.version} (${MONGOD_BIN_ENV})`);
+    mongo = await startMongo({ root, label: "runtime-selftest" });
+    const dbpath = mongo.dbpath;
+    const backendRequire = require("node:module").createRequire(path.join(BACKEND_DIR, "package.json"));
+    const { MongoClient } = backendRequire("mongodb");
+    const client = new MongoClient(mongo.uri, { directConnection: true, serverSelectionTimeoutMS: 5000 });
+    await client.connect();
+    let probeOk = false;
+    try {
+      const hello = await client.db("admin").command({ hello: 1 });
+      const dbName = `lumi_hotfix_test_p2h_selftest_${Date.now()}`;
+      const probe = client.db(dbName).collection("_probe");
+      await probe.insertOne({ ok: true });
+      const count = await probe.countDocuments();
+      await client.db(dbName).dropDatabase();
+      probeOk = hello.isWritablePrimary === true && count === 1;
+    } finally {
+      await client.close();
+    }
+    const port = mongo.port;
+    const version = mongo.version;
+    const dbpathInsideRoot = path.resolve(dbpath).startsWith(path.resolve(root) + path.sep);
+    const stopped = await stopMongo(mongo);
+    mongo = null;
+    const portClosed = !(await canConnect(port, 300));
+    const dbpathRemoved = !fs.existsSync(dbpath);
+    const result = {
+      ok: probeOk && stopped && portClosed && dbpathRemoved && port !== 27017 && dbpathInsideRoot && version === runtime.version,
+      version,
+      port,
+      loopbackOnly: true,
+      disposableReplicaSet: "p2h",
+      dbpathInsideTempRoot: dbpathInsideRoot,
+      stopped,
+      portClosed,
+      dbpathRemoved,
+    };
+    log(JSON.stringify(result, null, 2));
+    return result.ok ? 0 : 1;
+  } finally {
+    if (mongo) {
+      try {
+        await stopMongo(mongo);
+      } catch {
+        /* ignored */
+      }
+    }
+    const resolved = path.resolve(root);
+    if (resolved.startsWith(path.resolve(os.tmpdir()) + path.sep)) {
+      try {
+        fs.rmSync(resolved, { recursive: true, force: true });
+      } catch {
+        /* ignored */
+      }
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Main                                                                 */
 /* ------------------------------------------------------------------ */
 
@@ -2006,6 +2548,8 @@ async function main() {
 
   if (mode === "gate-self-test") return runGateSelfTest();
   if (mode === "orchestrate-self-test") return runOrchestrateSelfTest();
+  if (mode === "infra-self-test") return runInfraSelfTest();
+  if (mode === "mongo-runtime-self-test") return runMongoRuntimeSelfTest();
 
   const gate = preflight({ expectedRunnerSha: args["expect-runner-sha"] });
   if (!gate.ok) return 10;
@@ -2078,4 +2622,13 @@ module.exports = {
   CORRECTIVE_PATHS,
   P2H_IMMUTABLE_HASHES,
   P1_INTEGRATION_HASHES,
+  MONGOD_BIN_ENV,
+  resolveMongoExecutable,
+  buildMongoArgs,
+  assertIsolatedMongoConfig,
+  startMongo,
+  stopMongo,
+  verifyHostedBuild,
+  runInfraSelfTest,
+  runMongoRuntimeSelfTest,
 };

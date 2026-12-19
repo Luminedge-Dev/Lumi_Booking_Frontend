@@ -23,10 +23,16 @@ construction; P2-H-B is the acceptance execution; P2-H-B-C1 corrects the
 lifecycle gate and orchestration coverage (`LUM-I86`, `LUM-I87`) without
 changing any application assertion. P2-H-B-C2 reconciles the verified backend
 baseline with the committed P3-FAST-01 CORS preflight caching corrective
-(`maxAge: 600`) and keeps the lifecycle-aware gate strict.
+(`maxAge: 600`) and keeps the lifecycle-aware gate strict. P2-H-B-C3 resolves
+the three confirmed infrastructure blockers (`LUM-I88` hosted-build fallback
+classification, `LUM-I89` explicit validated MongoDB executable contract, and
+`LUM-I90` Phase 1 backend identity reconciliation) without application changes.
 
-The P1 Admin infrastructure under `tests/integration/p1-admin-browser/` is
-**unchanged** and is not extended by this work.
+The P1 Admin harness, fixture and outbound guard under
+`tests/integration/p1-admin-browser/` remain unchanged; in P2-H-B-C3 the P1
+runner was narrowly reconciled for the verified backend baseline and the shared
+MongoDB contract (the directory still contains exactly five files, and its
+protected hashes were updated in `P1_INTEGRATION_HASHES`).
 
 ## Approved repository layout and revisions
 
@@ -36,10 +42,12 @@ The P1 Admin infrastructure under `tests/integration/p1-admin-browser/` is
 | Backend (verified P3-FAST-01 baseline) | `Lumi_Booking_Backend` | `5f5bfbb149efab4a67ea5b987557a5e563f5f333` |
 | Frozen reference | `Luminedge_Booking_Frontend_Production` | `cfae255e2e7f128f5aa7fbd29514e617e13ba020` |
 
-`682dc30` is the committed P2-H-A baseline. The Q-J/LUM-I86 corrective may add
-descendant commits that touch **only** `tests/integration/p2-h/run.cjs` and
-`tests/integration/p2-h/README.md`; the gate accepts that state as
-`committed-corrective`. It does not hardcode the future corrective SHA, so it
+`682dc30` is the committed P2-H-A baseline. Authorised corrective descendants
+may touch **only** the integration infrastructure paths
+`tests/integration/p2-h/run.cjs`, `tests/integration/p2-h/README.md`,
+`tests/integration/p1-admin-browser/run.cjs` and
+`tests/integration/p1-admin-browser/README.md`; the gate accepts that state as
+`committed-corrective`. It does not hardcode a future corrective SHA, so it
 does not become stale when this file is committed.
 
 The backend gate requires the exact verified SHA `5f5bfbb` (the P3-FAST-01
@@ -56,9 +64,18 @@ association or a deployed build (`LUM-I39`).
 - Node.js 22 (the repository declares `22.x`; `sanitize-html@2.18.2` needs a
   modern 22 runtime on the host that deploys it).
 - npm with the committed lockfiles.
-- MongoDB 8.0 binaries (`C:\Program Files\MongoDB\Server\8.0\bin\mongod.exe` on
-  this machine). A task-owned disposable single-node replica set is started by
-  `run.cjs`; port 27017 is refused.
+- MongoDB server binary supplied explicitly via the shared runner contract:
+  set `MONGOD_BIN` to an **absolute path** to a `mongod` executable (PowerShell
+  example: `$env:MONGOD_BIN = "C:\<path>\<mongod>.exe"`). Both this runner and
+  the P1 Admin runner require it, verify that the file exists, is a file and
+  responds to `--version` with a MongoDB `db version vX.Y.Z`, record the
+  reported version before tests, and never search `PATH`, hardcode a developer
+  path, connect to an existing service or auto-download a binary. Locally
+  authorised and verified in P2-H-B-C3 with MongoDB **8.2.6**; historical
+  baseline was 8.0.32 (this is not a production compatibility claim). A
+  task-owned disposable single-node replica set is started on a free loopback
+  port with a task-owned dbpath; port 27017 is refused and existing-port reuse
+  is rejected.
 - Microsoft Edge (headless) for the browser harness.
 - No external network for the executed tests. `npm ci` is the only authorised
   registry access.
@@ -74,6 +91,12 @@ node tests/integration/p2-h/run.cjs --mode gate-self-test
 
 # pure stage-accounting / failure-propagation / cleanup-exit simulations
 node tests/integration/p2-h/run.cjs --mode orchestrate-self-test
+
+# focused hosted-origin and MongoDB-contract self-tests (MONGOD_BIN required)
+node tests/integration/p2-h/run.cjs --mode infra-self-test
+
+# guarded disposable MongoDB startup, primary probe and cleanup proof
+node tests/integration/p2-h/run.cjs --mode mongo-runtime-self-test
 
 # disposable replica set + fixture A/B + fingerprint equality (+ services)
 node tests/integration/p2-h/run.cjs --mode fixture
@@ -127,7 +150,7 @@ node tests/integration/p2-h/verify-p2h-services.cjs --backend <backend> --mode a
      [--frontend-origin http://127.0.0.1:<port>]
 ```
 
-## Entry-gate lifecycle (`LUM-I86`; P2-H-B-C2)
+## Entry-gate lifecycle (`LUM-I86`; P2-H-B-C2/C3)
 
 The gate classifies the repository before anything is installed or started. It
 never accepts an arbitrary descendant merely because it shares an ancestor.
@@ -135,8 +158,8 @@ never accepts an arbitrary descendant merely because it shares an ancestor.
 | State | Condition | Final acceptance |
 |---|---|---|
 | `baseline` | `HEAD == 682dc30`, worktree and index clean | yes |
-| `candidate` | index clean, no untracked files; committed changes since `682dc30` (if any) and all unstaged changes are limited to `run.cjs` + `README.md` | **no** — `--mode all` refuses |
-| `committed-corrective` | `HEAD` descends from `682dc30`, clean, and every path touched by `682dc30..HEAD` is `run.cjs` or `README.md` | yes |
+| `candidate` | index clean, no untracked files; committed changes since `682dc30` (if any) and all unstaged changes are limited to the four authorised P1/P2-H runner and README paths | **no** — `--mode all` refuses |
+| `committed-corrective` | `HEAD` descends from `682dc30`, clean, and every path touched by `682dc30..HEAD` is one of the four authorised P1/P2-H runner/README paths | yes |
 
 `candidate` covers both review of the first corrective on the `682dc30`
 baseline and an uncommitted successor corrective on top of an already committed
@@ -318,17 +341,17 @@ Only authorised test-infrastructure defects are fixed.
 | `install` | `npm ci` for backend and frontend | 11 |
 | `hosted-copy` | isolated second frontend copy (including `node_modules`) | 11 |
 | `build-local` | production build with the task-owned loopback proxy origin; route inventory and origin scan | 11 |
-| `hosted-build` | production build with `NETLIFY=true` and `https://api.example.test`; route inventory, synthetic-origin scan, zero loopback | 11 |
+| `hosted-build` | production build with `NETLIFY=true` and `https://api.example.test`; route inventory, structurally verified compiled config origin (dead dev fallback and exact framework defaults classified inert; active/uncertified loopback fails) | 11 |
 | `typecheck` | `tsc --noEmit` | 14 |
 | `lint` | `npm run lint` | 14 |
-| `mongo` | disposable single-node replica set on loopback, non-27017 | 11 |
+| `mongo` | validated `MONGOD_BIN` version recorded; disposable single-node replica set on loopback, non-27017 | 11 |
 | `fixture` | generations A/B, 30/30 each, fingerprint equality | 11 |
 | `frontend-suites` | 17 permanent suites, `node --test --test-reporter=tap` | 14 |
 | `frontend-suites-serial` | same list with `--test-concurrency=1` | 14 |
 | `backend-suites` | 17 suites against the disposable replica set | 14 |
 | `services-optimizer` | 79 reconstructed service checks **plus** 14 controlled optimizer checks over a synthetic-transport `next start` | 13 |
 | `browser` | two independent S1–S10/A1–A2 runs | 12 |
-| `p1-admin` | committed P1 Admin runner, unchanged (36/36 × 2) | 14 |
+| `p1-admin` | committed P1 Admin runner (reconciled backend identity/Mongo contract; 36/36 × 2) | 14 |
 | `artifact-integrity` | re-runs the lifecycle gate with the reviewed runner hash pinned | 14 |
 
 Every stage records id, required flag, exit code, duration and a detail string
