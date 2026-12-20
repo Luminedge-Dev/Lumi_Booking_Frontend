@@ -395,7 +395,10 @@ function buildPlan(referenceMs) {
   eligibleUser.adminSectionBySchedule[SCHEDULE.s2] = {
     adminComments: "Synthetic P2H S2 Admin Comment",
     schemeCode: "P2H-SCHEME-S2",
-    resultDate: dhakaDateString(referenceMs + 8 * DAY_MS),
+    // Keep the synthetic publishing date clearly distinct from s1 for any
+    // current calendar date so field-level raster discrimination is not
+    // degraded by visually similar day glyphs (P2-H-B-C6 / LUM-I96).
+    resultDate: dhakaDateString(referenceMs + 30 * DAY_MS),
     adminSignature: "Synthetic P2H S2 Admin Sign",
     overallScore: "6.0",
     proficiencyLevel: "Competent User",

@@ -138,6 +138,9 @@ node tests/integration/p2-h/run.cjs --mode infra-self-test
 # controlled negative validators: PDF, invariants, idempotency, chart, coverage
 node tests/integration/p2-h/run.cjs --mode supplementary-self-test
 
+# controlled failure-evidence retention/sanitization/exit-code proof
+node tests/integration/p2-h/run.cjs --mode evidence-self-test
+
 # guarded disposable MongoDB startup, primary probe and cleanup proof
 node tests/integration/p2-h/run.cjs --mode mongo-runtime-self-test
 
@@ -411,6 +414,21 @@ Cleanup stops recorded PIDs, removes the disposable database directory, deletes
 the task-owned temp root and sweeps browser profiles. A cleanup that cannot be
 confirmed is exit `20` and is reported as an incomplete acceptance condition.
 
+**Sanitized failure-evidence retention (P2-H-B-C6).** Before browser-stage
+cleanup, a failed browser run writes a bounded JSON summary to
+`%TEMP%\opencode\p2h-failure-evidence\p2h-failure-browser-<timestamp>.json`
+(or the platform equivalent of `os.tmpdir()/opencode/p2h-failure-evidence`).
+The summary is outside the disposable temp root and records the stage failure
+exit code, run/scenario identity, failed checks, exception message and stack,
+failed step, sanitized runtime state and recent proxy status rows. Any failure
+screenshot is stored as a sibling PNG referenced by the JSON. Authentication
+tokens, cookies, headers, passwords, secrets and storage values are redacted or
+omitted; disposable databases, profiles, installs and temp roots are still
+removed. The runner prints `failure evidence: <path>` on failure and preserves
+the original failure exit code (cleanup failure still dominates with exit 20).
+`--mode evidence-self-test` proves this mechanism with a controlled synthetic
+failure.
+
 Failure classes used in the report: application regression, contract/expectation
 discrepancy, fixture-precondition defect, harness/fault-injection defect,
 infrastructure/environment limitation, known existing issue, safety breach.
@@ -517,8 +535,12 @@ step. Remaining boundaries must still be respected:
   extends A2/PDF8/TRFB and adds TRFS plus focused permanent regression
   assertions. **P2-H-B-C5** resolves `LUM-I93`: accepted A2 restores all fixture
   bookings and seat counters through the existing `resetAllBookings()` helper
-  before navigation, so the S8 reschedule of b1 to s2 cannot leak into A2.
-  C4, TRF-C1 and C5 must be committed before `--mode all` can run the full
+  before navigation, so the S8 reschedule of b1 to s2 cannot leak into A2
+  (committed as `d400712`). **P2-H-B-C6** persists sanitized failure evidence
+  before cleanup, records stack/failed-step diagnostics, adds the controlled
+  `--mode evidence-self-test`, and corrects the TRFS date-field fixture
+  fragility (`LUM-I96`) without weakening assertions or thresholds.
+  C4, TRF-C1, C5 and C6 must be committed before `--mode all` can run the full
   committed manifest; candidate evidence is not acceptance.
 
 ## Known limitations
@@ -538,10 +560,14 @@ step. Remaining boundaries must still be respected:
   (A2 student, TRFS student/Home, PDF8 FinalTRFPage) are verified by decoded
   raster-to-rendered-DOM page and field correlation. No OCR is performed.
 - `LUM-I92` is corrected and committed in TRF-C1 (`38d365a`); `LUM-I93` A2
-  fixture-state isolation is corrected in the uncommitted P2-H-B-C5 candidate
-  pending developer commit and committed `--mode all`; `LUM-I91` (TRF >500
-  truncation) remains open and untouched; no test here claims all-record export
-  completeness above the synthetic dataset.
+  fixture-state isolation is corrected and committed in P2-H-B-C5 (`d400712`);
+  `LUM-I95` TRFB pre-check failure root cause remains unresolved (not reproduced
+  in P2-H-B-C6 focused/order checks on Edge 159.0.4402.72); `LUM-I96`
+  TRFS date-field raster-margin fixture fragility is corrected in P2-H-B-C6
+  by making the synthetic s2 `Result Publishing Date` clearly distinct
+  (`referenceMs + 30 days`), preserving all assertions and thresholds;
+  `LUM-I91` (TRF >500 truncation) remains open and untouched; no test here
+  claims all-record export completeness above the synthetic dataset.
 - Local evidence is never staging or deployment evidence (`LUM-I49`,
   `LUM-I39`).
 - `LUM-I29` remains open; no dependency change is authorised here.

@@ -22,6 +22,8 @@
  *   --mode supplementary-self-test  controlled negative validators (PDF, invariants,
  *                               idempotency evidence, chart mapping, scenario coverage)
  *   --mode mongo-runtime-self-test  guarded disposable MongoDB startup/primary/cleanup proof
+ *   --mode evidence-self-test       controlled failure-evidence retention/sanitization/
+ *                                   exit-code proof
  *
  * Entry-gate lifecycle (P2-H-B-C1/C2/C3, LUM-I86/LUM-I88/I89/I90):
  *   baseline             HEAD == 682dc30 (the committed P2-H-A revision), clean tree.
@@ -64,6 +66,7 @@ const MONGOD_BIN_ENV = "MONGOD_BIN";
 const MONGOD_PROBE_TIMEOUT_MS = 15000;
 const EDGE = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
 const NPM_CLI = path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
+const DEFAULT_FAILURE_EVIDENCE_DIR = path.join(os.tmpdir(), "opencode", "p2h-failure-evidence");
 
 const EXPECTED = Object.freeze({
   frontendBranch: "feat/production-parity-migration",
@@ -123,9 +126,9 @@ const CORRECTIVE_PATHS = Object.freeze([
  * that review is rejected by the lifecycle gate. run.cjs/README remain the
  * candidate-review pair (runner hash pinned via --expect-runner-sha). */
 const P2H_IMMUTABLE_HASHES = Object.freeze({
-  "fixture.cjs": "3B4F6A0A4A637344793CC71D8DF02FCF25CA2A2E9EDEBAD72D3EC6CD7B5CEAC1",
+  "fixture.cjs": "9FB6500F2623C1D412783C8500BF29748A47E56259C5B76B8289AC96E9F9CBA5",
   "fault-proxy.cjs": "76456A6AA52B4180A45520FD3751B850CF3A045CF4A4AA6A03737CA1F76292DD",
-  "verify-p2h-browser.js": "8B755D7715C2185AE86A29AD0F29D45A3F058C84B4FE72B2AF075F51259F5348",
+  "verify-p2h-browser.js": "36E0EBE54D33AFEB326B904E5D6B14938B4B7C49267C058516B7399FF4490B48",
   "verify-p2h-services.cjs": "1860B8DF86F75BE824A3CABFB20582D32D98754D122CB076A5E8E45267A7CDE0",
 });
 
@@ -2540,7 +2543,26 @@ async function stageBrowser(ctx, { smoke = false } = {}) {
     )
     .join(", ");
   const ok = failed.length === 0 && completed.length === runs.length;
-  return { ok, exit: ok ? 0 : 12, detail };
+  const stageExit = ok ? 0 : 12;
+  const result = { ok, exit: stageExit, detail };
+  if (!ok) {
+    const retained = writeFailureEvidence({
+      mode: "browser",
+      stageId: "browser",
+      stageExit,
+      detail,
+      runs: completed,
+      expectedRuns: runs.map(([key]) => key),
+    });
+    if (retained.ok) {
+      summary.failureEvidence = retained.path;
+      log(`failure evidence: ${retained.path}`);
+    } else {
+      summary.failureEvidence = null;
+      logError(`failure evidence write failed: ${retained.error}`);
+    }
+  }
+  return result;
 }
 
 async function stageP1(ctx) {
@@ -2646,6 +2668,177 @@ async function runStandardMode({ root, mode, reuse, args }) {
   if (mode === "browser") stages.push({ id: "browser", exitCode: 12, run: () => stageBrowser(ctx) });
   if (mode === "self-test") stages.push({ id: "browser-smoke", exitCode: 12, run: () => stageBrowser(ctx, { smoke: true }) });
   return { ctx, result: await runStages(stages) };
+}
+
+/* ------------------------------------------------------------------ */
+/* Sanitized failure-evidence retention (P2-H-B-C6)                     */
+/* ------------------------------------------------------------------ */
+
+const FAILURE_EVIDENCE_SCHEMA = "p2h-failure-evidence-v1";
+const SENSITIVE_KEY_RE = /^(?:authorization|cookie|cookies|set-cookie|token|accesstoken|refreshtoken|password|passwd|secret|header|headers|localstorage|sessionstorage)$/i;
+const JWT_RE = /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g;
+
+function redactFailureString(value) {
+  let text = String(value == null ? "" : value);
+  text = text.replace(JWT_RE, "[REDACTED_JWT]");
+  text = text.replace(/Bearer\s+[A-Za-z0-9._~+\/-]+=*/gi, "Bearer [REDACTED]");
+  text = text.replace(
+    /(password|passwd|secret|accessToken|token|cookie)\s*[:=]\s*("[^"]*"|'[^']*'|[^\s,;]+)/gi,
+    "$1=[REDACTED]"
+  );
+  return text.length > 12000 ? `${text.slice(0, 12000)}...[truncated]` : text;
+}
+
+function sanitizeFailureValue(value, key = "", depth = 0) {
+  if (key && SENSITIVE_KEY_RE.test(key)) return "[REDACTED]";
+  if (value == null || typeof value === "boolean" || typeof value === "number") return value;
+  if (typeof value === "string") return redactFailureString(value);
+  if (depth > 12) return "[MAX_DEPTH]";
+  if (Array.isArray(value)) {
+    const cap = 200;
+    const out = value.slice(0, cap).map((entry) => sanitizeFailureValue(entry, "", depth + 1));
+    if (value.length > cap) out.push(`[TRUNCATED ${value.length - cap} ITEMS]`);
+    return out;
+  }
+  if (typeof value === "object") {
+    const out = {};
+    for (const [entryKey, entryValue] of Object.entries(value)) {
+      if (entryKey === "screenshotPngBase64") continue;
+      if (SENSITIVE_KEY_RE.test(entryKey)) {
+        out[entryKey] = "[REDACTED]";
+        continue;
+      }
+      out[entryKey] = sanitizeFailureValue(entryValue, entryKey, depth + 1);
+    }
+    return out;
+  }
+  return redactFailureString(value);
+}
+
+function sanitizeFailureScenario(scenario, context) {
+  const checks = Array.isArray(scenario.checks) ? scenario.checks : [];
+  const evidence = sanitizeFailureValue(scenario.evidence || {});
+  const rawDiag = scenario.evidence && scenario.evidence.failureDiagnostic;
+  if (
+    rawDiag &&
+    typeof rawDiag.screenshotPngBase64 === "string" &&
+    rawDiag.screenshotPngBase64.length >= 32 &&
+    /^[A-Za-z0-9+/=]+$/.test(rawDiag.screenshotPngBase64)
+  ) {
+    const safeId = String(scenario.id || "scenario").replace(/[^A-Za-z0-9_-]/g, "_");
+    const file = `${context.prefix}-${context.runKey}-${safeId}.png`;
+    context.screenshots.push({ file, data: rawDiag.screenshotPngBase64, runKey: context.runKey, scenario: scenario.id });
+    if (evidence.failureDiagnostic && typeof evidence.failureDiagnostic === "object") {
+      evidence.failureDiagnostic.screenshotFile = file;
+    }
+  }
+  return {
+    id: scenario.id,
+    name: scenario.name,
+    status: scenario.status,
+    failedStep: scenario.failedStep ? redactFailureString(scenario.failedStep) : null,
+    error: scenario.error ? redactFailureString(scenario.error) : null,
+    errorStack: scenario.errorStack ? redactFailureString(scenario.errorStack) : null,
+    checks: checks.map((entry) => ({
+      name: redactFailureString(entry.name),
+      ok: Boolean(entry.ok),
+      detail: sanitizeFailureValue(entry.detail),
+    })),
+    evidence,
+  };
+}
+
+function failureRunSummary(run, context) {
+  const report = run && run.report ? run.report : null;
+  const scenarios = report && Array.isArray(report.scenarios)
+    ? report.scenarios.filter((scenario) => scenario && scenario.status !== "NOT RUN")
+    : [];
+  if (!report) {
+    return { runKey: run && run.key, exit: run && run.code, reportMissing: true };
+  }
+  return {
+    runKey: run.key,
+    exit: run.code,
+    ok: report.ok,
+    executed: report.executed,
+    passed: report.passed,
+    failed: report.failed,
+    notRun: report.notRun,
+    acceptedScenarios: report.acceptedScenarios,
+    acceptedChecks: report.acceptedChecks,
+    supplementaryScenarios: report.supplementaryScenarios,
+    supplementaryChecks: report.supplementaryChecks,
+    coverageFailures: sanitizeFailureValue(report.coverageFailures || []),
+    runtime: sanitizeFailureValue(report.runtime || {}),
+    scenarios: scenarios.map((scenario) => {
+      if (scenario.status === "PASS") {
+        return { id: scenario.id, status: scenario.status, checks: Array.isArray(scenario.checks) ? scenario.checks.length : 0 };
+      }
+      return sanitizeFailureScenario(scenario, { ...context, runKey: run.key });
+    }),
+  };
+}
+
+function writeFailureEvidence({
+  mode,
+  stageId,
+  stageExit,
+  detail,
+  runs = [],
+  expectedRuns = [],
+  evidenceDir = DEFAULT_FAILURE_EVIDENCE_DIR,
+} = {}) {
+  try {
+    fs.mkdirSync(evidenceDir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const prefix = `p2h-failure-${stageId || "stage"}-${stamp}`;
+    const screenshots = [];
+    const context = { prefix, screenshots };
+    const runSummaries = runs.map((run) => failureRunSummary(run, context));
+    const executedKeys = runs.map((run) => run.key);
+    const document = {
+      schema: FAILURE_EVIDENCE_SCHEMA,
+      createdAt: new Date().toISOString(),
+      mode: mode || summary.mode || null,
+      stage: {
+        id: stageId || null,
+        exit: Number.isInteger(stageExit) ? stageExit : null,
+        detail: redactFailureString(detail || ""),
+      },
+      failureExitPreserved: {
+        stageExit: Number.isInteger(stageExit) ? stageExit : null,
+        processExitBeforeCleanup: Number.isInteger(stageExit) ? stageExit : null,
+        cleanupFailureMayDominateWith: 20,
+      },
+      expectedRuns: expectedRuns.map(String),
+      executedRuns: executedKeys,
+      notExecutedRuns: expectedRuns.map(String).filter((key) => !executedKeys.includes(key)),
+      artifacts: [],
+      runs: runSummaries,
+    };
+    for (const shot of screenshots) {
+      const bytes = Buffer.from(shot.data, "base64");
+      if (bytes.length < 16 || bytes.subarray(0, 8).toString("hex") !== "89504e470d0a1a0a") continue;
+      const pngPath = path.join(evidenceDir, shot.file);
+      fs.writeFileSync(pngPath, bytes);
+      document.artifacts.push({
+        type: "screenshot",
+        runKey: shot.runKey,
+        scenario: shot.scenario,
+        file: shot.file,
+        bytes: bytes.length,
+      });
+    }
+    const jsonPath = path.join(evidenceDir, `${prefix}.json`);
+    fs.writeFileSync(jsonPath, JSON.stringify(document, null, 2), "utf8");
+    return {
+      ok: true,
+      path: jsonPath,
+      artifacts: document.artifacts.map((artifact) => path.join(evidenceDir, artifact.file)),
+    };
+  } catch (error) {
+    return { ok: false, error: redactFailureString(error && error.message ? error.message : String(error)) };
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -3755,6 +3948,168 @@ function runSupplementarySelfTest() {
   return failed.length ? 1 : 0;
 }
 
+function runEvidenceSelfTest() {
+  const cases = [];
+  const record = (name, pass, detail) => {
+    cases.push({ name, pass });
+    if (pass) log(`PASS ${name}${detail ? ` :: ${detail}` : ""}`);
+    else logError(`FAIL ${name}${detail ? ` :: ${detail}` : ""}`);
+  };
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "p2h-evidence-selftest-"));
+  try {
+    const root = path.join(parent, "temp-root");
+    const evidenceDir = path.join(parent, "evidence");
+    fs.mkdirSync(path.join(root, "nested"), { recursive: true });
+    fs.writeFileSync(path.join(root, "nested", "temporary.log"), "temporary disposable content");
+    const pngBase64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    const fakeJwt = "eyJhbGciOiJIUzI1NiJ9.eyJ1c2VySWQiOiJzeW50aGV0aWMifQ.c2VjcmV0c2lnbmF0dXJlMTIzNDU2";
+    const fakeSecret = "P2H-SELFTEST-SECRET-DO-NOT-RETAIN";
+    const report = {
+      ok: false,
+      executed: 1,
+      passed: 0,
+      failed: 1,
+      notRun: 29,
+      acceptedScenarios: 0,
+      acceptedChecks: 0,
+      supplementaryScenarios: 1,
+      supplementaryChecks: 0,
+      coverageFailures: ["scenario TRFB status FAIL"],
+      runtime: {
+        pageErrors: [],
+        consoleErrors: [`Authorization: Bearer ${fakeJwt}`],
+        blockedExternal: [],
+      },
+      scenarios: [
+        {
+          id: "TRFB",
+          name: "TRF Bar chart runtime rendering",
+          status: "FAIL",
+          error: `controlled synthetic failure Authorization: Bearer ${fakeJwt} password=${fakeSecret}`,
+          errorStack: "Error: controlled synthetic failure\n    at trfb (verify-p2h-browser.js:1:1)",
+          failedStep: "at trfb (verify-p2h-browser.js:1:1)",
+          checks: [
+            {
+              name: "TRFB synthetic failed assertion",
+              ok: false,
+              detail: { expected: "x", actual: "y", token: fakeJwt },
+            },
+          ],
+          evidence: {
+            failureDiagnostic: {
+              scenario: "TRFB",
+              error: `Bearer ${fakeJwt}`,
+              page: {
+                url: "http://127.0.0.1:1/admin/finaltrf?userId=synthetic&scheduleId=s1",
+                text: `password=${fakeSecret}`,
+                localStorage: `accessToken=${fakeJwt}`,
+              },
+              proxy: [{ method: "GET", path: "/api/v1/admin/feedback-status/synthetic/s1", status: 200 }],
+              headers: { Authorization: `Bearer ${fakeJwt}`, Cookie: `accessToken=${fakeJwt}` },
+              screenshotPngBase64: pngBase64,
+            },
+            sessionStorage: { token: fakeJwt },
+            storageToken: fakeJwt,
+            password: fakeSecret,
+          },
+        },
+      ],
+    };
+    const retained = writeFailureEvidence({
+      mode: "browser",
+      stageId: "browser",
+      stageExit: 12,
+      detail: "A 0/1 controlled synthetic failure",
+      runs: [{ key: "A", code: 1, report }],
+      expectedRuns: ["A", "B"],
+      evidenceDir,
+    });
+    record(
+      "failure evidence file written outside disposable root",
+      retained.ok && fs.existsSync(retained.path) && retained.path.startsWith(evidenceDir),
+      retained.ok ? retained.path : retained.error
+    );
+    const parsed = JSON.parse(fs.readFileSync(retained.path, "utf8"));
+    record(
+      "original failure exit code retained",
+      parsed.stage.exit === 12 &&
+        parsed.failureExitPreserved.stageExit === 12 &&
+        parsed.failureExitPreserved.processExitBeforeCleanup === 12 &&
+        combineExit({ exitCode: 12 }, true) === 12
+    );
+    const failed = parsed.runs[0].scenarios.find((scenario) => scenario.id === "TRFB");
+    record(
+      "scenario identity, failed assertion, exception and stack retained",
+      Boolean(
+        failed &&
+          failed.status === "FAIL" &&
+          failed.checks[0].name === "TRFB synthetic failed assertion" &&
+          failed.checks[0].ok === false &&
+          /controlled synthetic failure/.test(failed.error) &&
+          /at trfb/.test(failed.errorStack) &&
+          /at trfb/.test(failed.failedStep) &&
+          failed.checks[0].detail.expected === "x" &&
+          failed.evidence.failureDiagnostic.proxy[0].status === 200
+      )
+    );
+    record(
+      "unexecuted run recorded separately",
+      parsed.expectedRuns.join(",") === "A,B" &&
+        parsed.executedRuns.join(",") === "A" &&
+        parsed.notExecutedRuns.join(",") === "B"
+    );
+    const serialized = fs.readFileSync(retained.path, "utf8");
+    const secretChecks = {
+      jwtAbsent: !serialized.includes(fakeJwt),
+      secretAbsent: !serialized.includes(fakeSecret),
+      bearerAbsent: !serialized.includes(`Bearer ${fakeJwt}`),
+      headersRedacted: parsed.runs[0].scenarios[0].evidence.failureDiagnostic.headers === "[REDACTED]",
+      passwordRedacted: parsed.runs[0].scenarios[0].evidence.password === "[REDACTED]",
+      sessionStorageRedacted: parsed.runs[0].scenarios[0].evidence.sessionStorage === "[REDACTED]",
+      detailTokenRedacted: parsed.runs[0].scenarios[0].checks[0].detail.token === "[REDACTED]",
+      markerPresent: serialized.includes("[REDACTED]"),
+    };
+    const failedSecretChecks = Object.entries(secretChecks)
+      .filter(([, ok]) => !ok)
+      .map(([name]) => name);
+    record(
+      "tokens, headers, passwords and storage not retained",
+      failedSecretChecks.length === 0,
+      failedSecretChecks.length ? failedSecretChecks.join(",") : ""
+    );
+    const shotFile = parsed.artifacts.find((artifact) => artifact.type === "screenshot");
+    const shotBytes = shotFile ? fs.readFileSync(path.join(evidenceDir, shotFile.file)) : null;
+    record(
+      "sanitized failure screenshot retained as separate PNG",
+      Boolean(
+        shotFile &&
+          shotBytes &&
+          shotBytes.length === Buffer.from(pngBase64, "base64").length &&
+          shotBytes.subarray(0, 8).toString("hex") === "89504e470d0a1a0a" &&
+          parsed.runs[0].scenarios[0].evidence.failureDiagnostic.screenshotFile === shotFile.file &&
+          !("screenshotPngBase64" in parsed.runs[0].scenarios[0].evidence.failureDiagnostic)
+      )
+    );
+    fs.rmSync(root, { recursive: true, force: true });
+    record(
+      "evidence survives disposable root cleanup",
+      Boolean(
+        !fs.existsSync(root) &&
+          retained.ok &&
+          fs.existsSync(retained.path) &&
+          shotFile &&
+          fs.existsSync(path.join(evidenceDir, shotFile.file))
+      )
+    );
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+  const failedCases = cases.filter((entry) => !entry.pass);
+  log(`evidence self-test: ${cases.length - failedCases.length}/${cases.length}`);
+  return failedCases.length ? 1 : 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* Main                                                                 */
 /* ------------------------------------------------------------------ */
@@ -3770,6 +4125,7 @@ async function main() {
   if (mode === "infra-self-test") return runInfraSelfTest();
   if (mode === "supplementary-self-test") return runSupplementarySelfTest();
   if (mode === "mongo-runtime-self-test") return runMongoRuntimeSelfTest();
+  if (mode === "evidence-self-test") return runEvidenceSelfTest();
 
   const gate = preflight({ expectedRunnerSha: args["expect-runner-sha"] });
   if (!gate.ok) return 10;
@@ -3852,6 +4208,9 @@ module.exports = {
   runInfraSelfTest,
   runMongoRuntimeSelfTest,
   runSupplementarySelfTest,
+  runEvidenceSelfTest,
+  writeFailureEvidence,
+  DEFAULT_FAILURE_EVIDENCE_DIR,
   ACCEPTED_SCENARIO_IDS,
   SUPPLEMENTARY_SCENARIO_IDS,
   MANDATORY_SCENARIO_IDS,

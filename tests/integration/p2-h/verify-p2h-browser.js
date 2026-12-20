@@ -539,6 +539,88 @@ async function confirm() {
   if (!ok) throw new Error("Confirm Reschedule not found");
 }
 
+async function captureFailureDiagnostic(error, id) {
+  const diag = {
+    scenario: id,
+    at: new Date().toISOString(),
+    error: error && error.message ? String(error.message) : String(error),
+    errorStack: error && error.stack ? String(error.stack) : null,
+    runtime: {
+      pageErrors: runtime.pageErrors.slice(-10),
+      consoleErrors: runtime.consoleErrors.slice(-10),
+      blockedExternal: runtime.blockedExternal.slice(-10),
+    },
+    page: null,
+    proxy: null,
+    screenshotPngBase64: null,
+  };
+  try {
+    diag.page = await evaluate(
+      `(function(){
+         const canvases=[...document.querySelectorAll("canvas")];
+         const out={
+           url: location.href,
+           title: document.title,
+           readyState: document.readyState,
+           text: (document.body ? document.body.innerText : "").slice(0, 2000),
+           wrappers: document.querySelectorAll(".recharts-wrapper").length,
+           buttons: [...document.querySelectorAll("button")].slice(0, 20).map(b=>({text:(b.innerText||"").trim().slice(0,80),disabled:!!b.disabled})),
+           canvases: [],
+         };
+         for (const c of canvases) {
+           let nonBlank=0;
+           try {
+             const d=c.getContext("2d").getImageData(0,0,c.width,c.height).data;
+             for(let i=3;i<d.length;i+=4) if(d[i]!==0) nonBlank++;
+           } catch(e) {}
+           const chartProps=[];
+           try {
+             const key=Object.keys(c).find(k=>k.startsWith("__reactFiber$"));
+             let f=key?c[key]:null; let depth=0;
+             while(f&&depth<50){
+               const p=f.memoizedProps;
+               if(p&&p.data&&Array.isArray(p.data.labels)&&Array.isArray(p.data.datasets)){
+                 chartProps.push({labels:p.data.labels,datasets:p.data.datasets.map(ds=>({label:ds.label,data:ds.data,backgroundColor:ds.backgroundColor}))});
+               }
+               f=f.return; depth++;
+             }
+           } catch(e) {}
+           out.canvases.push({width:c.width,height:c.height,nonBlank,chartProps});
+         }
+         return out;
+       })()`
+    );
+  } catch (readError) {
+    diag.pageReadError = readError && readError.message ? readError.message : String(readError);
+  }
+  try {
+    const state = await ledger();
+    diag.proxy = Array.isArray(state.ledger)
+      ? state.ledger.slice(-20).map((row) => ({
+          seq: row.seq,
+          scenario: row.scenario,
+          method: row.method,
+          path: row.path,
+          status: row.status,
+          mode: row.mode,
+          injected: row.injected,
+          upstreamStatus: row.upstreamStatus,
+          bodyBytes: row.bodyBytes,
+          durationMs: row.durationMs,
+        }))
+      : [];
+  } catch (readError) {
+    diag.proxyReadError = readError && readError.message ? readError.message : String(readError);
+  }
+  try {
+    const shot = await send("Page.captureScreenshot", { format: "png" });
+    if (shot && shot.data) diag.screenshotPngBase64 = shot.data;
+  } catch (readError) {
+    diag.screenshotError = readError && readError.message ? readError.message : String(readError);
+  }
+  return diag;
+}
+
 async function runScenario(id, name, fn, { smoke = false } = {}) {
   const record = makeScenario(id, name);
   const selected = FILTER.length ? FILTER.includes(id) : PHASE === "smoke" ? smoke : true;
@@ -552,7 +634,15 @@ async function runScenario(id, name, fn, { smoke = false } = {}) {
     await clearRules();
     await fn(record);
   } catch (error) {
-    record.error = error.message;
+    record.error = error && error.message ? String(error.message) : String(error);
+    record.errorStack = error && error.stack ? String(error.stack) : null;
+    record.failedStep = record.errorStack
+      ? (record.errorStack.split("\n").find((line) => /^\s+at\s/.test(line)) || "").trim() || null
+      : null;
+    record.evidence.failureDiagnostic = await captureFailureDiagnostic(error, id).catch((diagError) => ({
+      scenario: id,
+      diagnosticError: diagError && diagError.message ? diagError.message : String(diagError),
+    }));
   } finally {
     await clearRules().catch(() => {});
   }
