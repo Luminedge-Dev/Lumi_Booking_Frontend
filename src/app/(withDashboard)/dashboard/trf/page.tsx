@@ -1,8 +1,7 @@
 /* eslint-disable @next/next/no-img-element */
 "use client";
 
-import { useState, useEffect, useRef } from "react";
-import axios from "axios";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { useSearchParams } from "next/navigation";
 import toast from "react-hot-toast";
 import type { Options as H2COptions } from "html2canvas";
@@ -22,6 +21,8 @@ import {
 // ⬇️ use the same helper you already use elsewhere
 import { getUserIdOnlyFromToken } from "@/app/helpers/jwt";
 import { API_BASE } from "@/lib/config";
+import http from "@/lib/http";
+import { formatDhakaExamDate } from "@/lib/dateUtils";
 
 ChartJS.register(CategoryScale, LinearScale, BarElement, Title, Tooltip);
 
@@ -105,80 +106,458 @@ interface FormData {
   };
 }
 
+type TrfLoadState = "idle" | "loading" | "ready" | "incomplete" | "empty" | "error";
+type BookingsLoadState = "idle" | "loading" | "ready" | "error";
+
+type JsonRecord = Record<string, unknown>;
+
+type ScheduleOption = {
+  key: string;
+  bookingId: string;
+  label: string;
+  bookingDate: string;
+  location: string;
+};
+
+const asRecord = (value: unknown): JsonRecord =>
+  value && typeof value === "object" && !Array.isArray(value) ? (value as JsonRecord) : {};
+
+const hasValue = (value: unknown): boolean =>
+  value !== null && value !== undefined && String(value).trim() !== "";
+
+const asString = (value: unknown): string =>
+  value === null || value === undefined ? "" : String(value);
+
+const asStringArray = (value: unknown): string[] =>
+  Array.isArray(value) ? value.map((item) => asString(item)) : [];
+
+const normaliseNotes = (value: unknown): string[] => {
+  const items = asStringArray(value);
+  return [0, 1, 2, 3, 4].map((index) => items[index] ?? "");
+};
+
+const toFiniteBand = (value: unknown): number | null => {
+  if (!hasValue(value)) return null;
+  const parsed = Number(String(value).trim());
+  return Number.isFinite(parsed) ? parsed : null;
+};
+
+const normaliseDateOnly = (value: unknown): string => {
+  if (!hasValue(value)) return "";
+  if (value instanceof Date) {
+    return isNaN(value.getTime()) ? "" : value.toISOString().slice(0, 10);
+  }
+  if (typeof value === "number") {
+    const parsed = new Date(value);
+    return isNaN(parsed.getTime()) ? "" : parsed.toISOString().slice(0, 10);
+  }
+  const text = String(value).trim();
+  const dmy = /^(\d{2})-(\d{2})-(\d{4})$/.exec(text);
+  if (dmy) return `${dmy[3]}-${dmy[2]}-${dmy[1]}`;
+  const ymd = /^(\d{4}-\d{2}-\d{2})/.exec(text);
+  if (ymd) return ymd[1];
+  const parsed = new Date(text);
+  return isNaN(parsed.getTime()) ? "" : parsed.toISOString().slice(0, 10);
+};
+
+const emptyLocks = (): Record<SegmentKey, boolean> => ({
+  reading: false,
+  writing: false,
+  listening: false,
+  speaking: false,
+});
+
+const emptyWritingScores = (): WritingScores => ({
+  task1_overall: "",
+  task1_TA: "",
+  task1_CC: "",
+  task1_LR: "",
+  task1_GRA: "",
+  task2_overall: "",
+  task2_TR: "",
+  task2_CC: "",
+  task2_LR: "",
+  task2_GRA: "",
+});
+
+const buildEmptyFormData = (): FormData => ({
+  readingFeedback: "",
+  listeningFeedback: "",
+  readingMarks: "",
+  writingMarks: "",
+  listeningMarks: "",
+  speakingMarks: "",
+  speakingFC: "",
+  speakingLR: "",
+  speakingGRA: "",
+  speakingPRO: "",
+  writingTask1TA: "",
+  writingTask1CC: "",
+  writingTask1LR: "",
+  writingTask1GRA: "",
+  writingTask1Feedback: "",
+  writingTask2TR: "",
+  writingTask2CC: "",
+  writingTask2LR: "",
+  writingTask2GRA: "",
+  writingTask2Feedback: "",
+  centreName: "",
+  testDate: "",
+  lastName: "",
+  firstName: "",
+  dateOfBirth: "",
+  sex: "",
+  schemeCode: "",
+  resultDate: "",
+  overall: "",
+  proficiency: "",
+  comments: "",
+  adminSignature: "",
+  writingSign: "",
+  speakingSign: "",
+  feedback: {
+    writingScores: emptyWritingScores(),
+    writingTask1: [],
+    writingTask2: [],
+    task1Notes: ["", "", "", "", ""],
+    task2Notes: ["", "", "", "", ""],
+    speakingScores: { FC: "", LR: "", GRA: "", PRO: "", Total: "" },
+    speakingNotes: "",
+  },
+});
+
+const isCanceledRequest = (error: unknown): boolean => {
+  const record = asRecord(error);
+  return (
+    record.code === "ERR_CANCELED" ||
+    record.name === "CanceledError" ||
+    record.code === "NO_VALID_TOKEN"
+  );
+};
+
+const readableError = (error: unknown, fallback: string): string => {
+  const record = asRecord(error);
+  const response = asRecord(record.response);
+  const data = asRecord(response.data);
+  if (hasValue(data.message)) return asString(data.message);
+  if (hasValue(record.message)) return asString(record.message);
+  return fallback;
+};
+
+const buildScheduleOptions = (rawBookings: unknown[], userId: string): ScheduleOption[] => {
+  const options: ScheduleOption[] = [];
+  const seen = new Set<string>();
+  for (const raw of rawBookings) {
+    const booking = asRecord(raw);
+    if (hasValue(booking.userId) && asString(booking.userId) !== asString(userId)) continue;
+    const key = hasValue(booking.scheduleId)
+      ? asString(booking.scheduleId).trim()
+      : asString(booking._id).trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const bookingDate = normaliseDateOnly(booking.bookingDate);
+    const name = hasValue(booking.name) ? asString(booking.name) : "Mock Test";
+    const testType = hasValue(booking.testType) ? asString(booking.testType) : "";
+    const location = hasValue(booking.location) ? asString(booking.location) : "";
+    const parts = [name];
+    if (testType) parts.push(testType);
+    if (bookingDate) parts.push(formatDhakaExamDate(bookingDate));
+    if (location) parts.push(location);
+    options.push({
+      key,
+      bookingId: asString(booking._id),
+      label: parts.join(" — "),
+      bookingDate,
+      location,
+    });
+  }
+  return options;
+};
+
+const deriveTrfRecord = ({
+  status,
+  adminData,
+  userDoc,
+  booking,
+}: {
+  status: JsonRecord;
+  adminData: JsonRecord;
+  userDoc: JsonRecord;
+  booking: ScheduleOption;
+}): {
+  formData: FormData;
+  locks: Record<SegmentKey, boolean>;
+  state: TrfLoadState;
+  missingFields: string[];
+  notice: string;
+} => {
+  const sourceWriting = asRecord(status.writingScores);
+  const writingScores: WritingScores = {
+    task1_overall: asString(sourceWriting.task1_overall),
+    task1_TA: asString(sourceWriting.task1_TA),
+    task1_CC: asString(sourceWriting.task1_CC),
+    task1_LR: asString(sourceWriting.task1_LR),
+    task1_GRA: asString(sourceWriting.task1_GRA),
+    task2_overall: asString(sourceWriting.task2_overall),
+    task2_TR: asString(sourceWriting.task2_TR),
+    task2_CC: asString(sourceWriting.task2_CC),
+    task2_LR: asString(sourceWriting.task2_LR),
+    task2_GRA: asString(sourceWriting.task2_GRA),
+  };
+
+  const task1Overall = toFiniteBand(writingScores.task1_overall);
+  const task2Overall = toFiniteBand(writingScores.task2_overall);
+  const writingComplete = task1Overall !== null && task2Overall !== null;
+  const writingWeighted = writingComplete
+    ? Math.round(((Number(task1Overall) + 2 * Number(task2Overall)) / 3) * 2) / 2
+    : null;
+  const writingMarks =
+    writingWeighted !== null && Number.isFinite(writingWeighted)
+      ? writingWeighted.toFixed(1)
+      : "";
+
+  const listeningBand = toFiniteBand(status.listeningMarks);
+  const readingBand = toFiniteBand(status.readingMarks);
+  const speakingBand = toFiniteBand(status.speakingMarks);
+  const hasAllBands =
+    listeningBand !== null &&
+    readingBand !== null &&
+    writingWeighted !== null &&
+    speakingBand !== null;
+  const adminOverall = hasValue(adminData.overallScore)
+    ? asString(adminData.overallScore).trim()
+    : "";
+  const derivedOverall = hasAllBands
+    ? (
+        Math.round(
+          ((Number(listeningBand) +
+            Number(readingBand) +
+            Number(writingWeighted) +
+            Number(speakingBand)) /
+            4) *
+            2
+        ) / 2
+      ).toFixed(1)
+    : "";
+  const overall = adminOverall || derivedOverall;
+
+  const firstName = asString(status.firstName).trim();
+  const lastName = asString(status.lastName).trim();
+  const dobRaw = userDoc.dateOfBirth ?? userDoc.dateofbirth ?? status.dateOfBirth;
+  const dateOfBirth = normaliseDateOnly(dobRaw);
+  const bookingDate = normaliseDateOnly(booking.bookingDate);
+  const testDate =
+    bookingDate ||
+    normaliseDateOnly(status.testDate) ||
+    normaliseDateOnly(adminData.testDate);
+  const resultDate = normaliseDateOnly(adminData.resultDate);
+  const centreName = hasValue(status.centreName)
+    ? asString(status.centreName)
+    : hasValue(adminData.centreName)
+    ? asString(adminData.centreName)
+    : "";
+  const schemeCode = hasValue(status.schemeCode)
+    ? asString(status.schemeCode)
+    : hasValue(adminData.schemeCode)
+    ? asString(adminData.schemeCode)
+    : "";
+  const writingTask1 = asStringArray(status.writingTask1);
+  const writingTask2 = asStringArray(status.writingTask2);
+  const task1Notes = normaliseNotes(status.task1Notes);
+  const task2Notes = normaliseNotes(status.task2Notes);
+  const speakingScores = {
+    FC: asString(status.speakingFC),
+    LR: asString(status.speakingLR),
+    GRA: asString(status.speakingGRA),
+    PRO: asString(status.speakingPRO),
+    Total: asString(status.speakingMarks),
+  };
+
+  const formData: FormData = {
+    firstName,
+    lastName,
+    dateOfBirth,
+    sex: asString(status.sex),
+    centreName,
+    testDate,
+    schemeCode,
+    resultDate,
+    overall,
+    proficiency: asString(adminData.proficiencyLevel),
+    comments: asString(adminData.adminComments),
+    adminSignature: asString(adminData.adminSignature),
+    readingFeedback: asString(status.readingFeedback),
+    listeningFeedback: asString(status.listeningFeedback),
+    readingMarks: asString(status.readingMarks),
+    writingMarks,
+    listeningMarks: asString(status.listeningMarks),
+    speakingMarks: asString(status.speakingMarks),
+    speakingFC: speakingScores.FC,
+    speakingLR: speakingScores.LR,
+    speakingGRA: speakingScores.GRA,
+    speakingPRO: speakingScores.PRO,
+    writingTask1TA: writingScores.task1_TA,
+    writingTask1CC: writingScores.task1_CC,
+    writingTask1LR: writingScores.task1_LR,
+    writingTask1GRA: writingScores.task1_GRA,
+    writingTask1Feedback: writingTask1.join("\n"),
+    writingTask2TR: writingScores.task2_TR,
+    writingTask2CC: writingScores.task2_CC,
+    writingTask2LR: writingScores.task2_LR,
+    writingTask2GRA: writingScores.task2_GRA,
+    writingTask2Feedback: writingTask2.join("\n"),
+    writingSign: asString(status.writingSign),
+    speakingSign: asString(status.speakingSign),
+    feedback: {
+      writingScores,
+      writingTask1,
+      writingTask2,
+      task1Notes,
+      task2Notes,
+      speakingScores,
+      speakingNotes: asString(status.speakingFeedback),
+    },
+  };
+
+  const locks: Record<SegmentKey, boolean> = {
+    listening: Boolean(status.listening),
+    reading: Boolean(status.reading),
+    writing: Boolean(status.writing),
+    speaking: Boolean(status.speaking),
+  };
+
+  const hasRecordedMarks = [
+    status.listeningMarks,
+    status.readingMarks,
+    status.speakingMarks,
+    ...Object.values(writingScores),
+  ].some(hasValue);
+  const hasRecordedFeedback = [
+    status.listeningFeedback,
+    status.readingFeedback,
+    status.speakingFeedback,
+    ...writingTask1,
+    ...writingTask2,
+    ...task1Notes,
+    ...task2Notes,
+  ].some(hasValue);
+  const hasAdminSection = [
+    adminData.overallScore,
+    adminData.proficiencyLevel,
+    adminData.resultDate,
+    adminData.schemeCode,
+    adminData.adminComments,
+    adminData.adminSignature,
+    adminData.centreName,
+    adminData.testDate,
+  ].some(hasValue);
+  const hasAnyRecordedData =
+    locks.listening ||
+    locks.reading ||
+    locks.writing ||
+    locks.speaking ||
+    hasRecordedMarks ||
+    hasRecordedFeedback ||
+    hasAdminSection;
+
+  const missingFields: string[] = [];
+  if (!firstName || !lastName) missingFields.push("Candidate name");
+  if (!dateOfBirth) missingFields.push("Date of birth");
+  if (!testDate) missingFields.push("Test date");
+  if (!resultDate) missingFields.push("Result date");
+  if (!centreName) missingFields.push("Centre name");
+  if (!schemeCode) missingFields.push("Scheme code");
+  if (listeningBand === null) missingFields.push("Listening");
+  if (readingBand === null) missingFields.push("Reading");
+  if (writingWeighted === null) missingFields.push("Writing");
+  if (speakingBand === null) missingFields.push("Speaking");
+  if (!overall) missingFields.push("Overall score");
+
+  const missingFeedback: string[] = [];
+  if (!hasValue(formData.listeningFeedback)) missingFeedback.push("Listening");
+  if (!hasValue(formData.readingFeedback)) missingFeedback.push("Reading");
+  if (!hasValue(formData.writingTask1Feedback) && !hasValue(formData.writingTask2Feedback)) {
+    missingFeedback.push("Writing");
+  }
+  if (!hasValue(formData.feedback.speakingNotes)) missingFeedback.push("Speaking");
+
+  if (!hasAnyRecordedData) {
+    return {
+      formData,
+      locks,
+      state: "empty",
+      missingFields,
+      notice: "Results for this mock test are not available yet.",
+    };
+  }
+  if (missingFields.length > 0) {
+    return {
+      formData,
+      locks,
+      state: "incomplete",
+      missingFields,
+      notice: `Results are not complete yet. Missing: ${missingFields.join(", ")}.`,
+    };
+  }
+  return {
+    formData,
+    locks,
+    state: "ready",
+    missingFields,
+    notice:
+      missingFeedback.length > 0
+        ? `Examiner feedback is not available for: ${missingFeedback.join(", ")}.`
+        : "",
+  };
+};
+
 const FinalTRFPage = () => {
   const searchParams = useSearchParams();
   const isPrint = searchParams.get("print") === "1";
+  const urlScheduleId = (searchParams.get("scheduleId") || "").trim();
 
   const trfRootRef = useRef<HTMLDivElement>(null);
   const page1Ref = useRef<HTMLDivElement>(null);
   const page2Ref = useRef<HTMLDivElement>(null);
+  const requestSeqRef = useRef(0);
+  const appliedUrlRef = useRef("");
 
   const [loading, setLoading] = useState(false);
   const [userId, setUserId] = useState<string | null>(null);
   const [saveStatus, setSaveStatus] = useState<string | null>(null);
-  const [lockedSegments, setLockedSegments] = useState<Record<SegmentKey, boolean>>({
-    reading: false,
-    writing: false,
-    listening: false,
-    speaking: false,
-  });
+  const [lockedSegments, setLockedSegments] = useState<Record<SegmentKey, boolean>>(emptyLocks);
+  const [formData, setFormData] = useState<FormData>(() => buildEmptyFormData());
 
-  const [formData, setFormData] = useState<FormData>({
-    readingFeedback: "",
-    listeningFeedback: "",
-    readingMarks: "",
-    writingMarks: "",
-    listeningMarks: "",
-    speakingMarks: "",
-    speakingFC: "",
-    speakingLR: "",
-    speakingGRA: "",
-    speakingPRO: "",
-    writingTask1TA: "",
-    writingTask1CC: "",
-    writingTask1LR: "",
-    writingTask1GRA: "",
-    writingTask1Feedback: "",
-    writingTask2TR: "",
-    writingTask2CC: "",
-    writingTask2LR: "",
-    writingTask2GRA: "",
-    writingTask2Feedback: "",
-    centreName: "",
-    testDate: "",
-    lastName: "",
-    firstName: "",
-    dateOfBirth: "",
-    sex: "",
-    schemeCode: "",
-    resultDate: "",
-    overall: "",
-    proficiency: "",
-    comments: "",
-    adminSignature: "",
-    writingSign: "",
-    speakingSign: "",
-    feedback: {
-      writingScores: {
-        task1_overall: "",
-        task1_TA: "",
-        task1_CC: "",
-        task1_LR: "",
-        task1_GRA: "",
-        task2_overall: "",
-        task2_TR: "",
-        task2_CC: "",
-        task2_LR: "",
-        task2_GRA: "",
-      },
-      writingTask1: [],
-      writingTask2: [],
-      task1Notes: ["", "", "", "", ""],
-      task2Notes: ["", "", "", "", ""],
-      speakingScores: { FC: "", LR: "", GRA: "", PRO: "", Total: "" },
-      speakingNotes: "",
+  const [bookingsState, setBookingsState] = useState<BookingsLoadState>("idle");
+  const [bookingsError, setBookingsError] = useState("");
+  const [scheduleOptions, setScheduleOptions] = useState<ScheduleOption[]>([]);
+  const [userProfile, setUserProfile] = useState<JsonRecord>({});
+  const [bookingsAttempt, setBookingsAttempt] = useState(0);
+  const [selectedScheduleKey, setSelectedScheduleKey] = useState("");
+  const [selectionError, setSelectionError] = useState("");
+  const [trfState, setTrfState] = useState<TrfLoadState>("idle");
+  const [trfError, setTrfError] = useState("");
+  const [trfNotice, setTrfNotice] = useState("");
+  const [trfAttempt, setTrfAttempt] = useState(0);
+
+  const resetTrfView = useCallback(() => {
+    setFormData(buildEmptyFormData());
+    setLockedSegments(emptyLocks());
+    setTrfError("");
+    setTrfNotice("");
+    setTrfState("idle");
+  }, []);
+
+  const chooseSchedule = useCallback(
+    (key: string) => {
+      requestSeqRef.current += 1;
+      setSelectionError("");
+      setSelectedScheduleKey(key);
+      resetTrfView();
+      if (key) setTrfState("loading");
     },
-  });
+    [resetTrfView]
+  );
 
   // ✅ Resolve user from JWT, not from query
   useEffect(() => {
@@ -189,135 +568,128 @@ const FinalTRFPage = () => {
     setUserId(id || null);
   }, []);
 
-  // fetch data when userId is available
+  // Resolve the authenticated student's own live bookings (owner-or-staff API)
   useEffect(() => {
     if (!userId) return;
+    let active = true;
+    const controller = new AbortController();
+    setBookingsState("loading");
+    setBookingsError("");
+    setScheduleOptions([]);
+    Promise.all([
+      http.get(`${API_BASE}/api/v1/user/bookings/${encodeURIComponent(userId)}`, {
+        signal: controller.signal,
+      }),
+      http.get(`${API_BASE}/api/v1/user/status/${encodeURIComponent(userId)}`, {
+        signal: controller.signal,
+      }),
+    ])
+      .then(([bookingsResponse, userResponse]) => {
+        if (!active) return;
+        const raw = asRecord(bookingsResponse.data).bookings;
+        if (!Array.isArray(raw)) throw new Error("Invalid bookings response.");
+        setScheduleOptions(buildScheduleOptions(raw, userId));
+        setUserProfile(asRecord(asRecord(userResponse.data).user));
+        setBookingsState("ready");
+      })
+      .catch((error: unknown) => {
+        if (!active || isCanceledRequest(error)) return;
+        setBookingsState("error");
+        setBookingsError(readableError(error, "Failed to load your mock test bookings."));
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [userId, bookingsAttempt]);
 
-    const fetchUserAndStatus = async () => {
-      setLoading(true);
+  // Apply the explicit ?scheduleId= selection, or the only unambiguous option.
+  // Multiple bookings never auto-select a "latest", "first" or "best" result.
+  useEffect(() => {
+    if (!userId || bookingsState !== "ready") return;
+    if (urlScheduleId) {
+      const urlKey = `${userId}:${urlScheduleId}`;
+      if (appliedUrlRef.current === urlKey) return;
+      appliedUrlRef.current = urlKey;
+      if (!scheduleOptions.some((option) => option.key === urlScheduleId)) {
+        chooseSchedule("");
+        setSelectionError("The selected mock test is not available for your account.");
+        return;
+      }
+      setSelectionError("");
+      chooseSchedule(urlScheduleId);
+      return;
+    }
+    if (scheduleOptions.length === 1) {
+      if (selectedScheduleKey !== scheduleOptions[0].key) {
+        chooseSchedule(scheduleOptions[0].key);
+      }
+      return;
+    }
+    if (scheduleOptions.length === 0 && selectedScheduleKey) {
+      chooseSchedule("");
+    }
+  }, [userId, bookingsState, scheduleOptions, urlScheduleId, selectedScheduleKey, chooseSchedule]);
+
+  // Retrieve schedule-scoped TRF data through the authenticated owner-or-staff
+  // contracts. A generation ticket + AbortController prevent stale responses
+  // from a previous selection overwriting the current result.
+  useEffect(() => {
+    if (!userId || !selectedScheduleKey || selectionError) return;
+    const option = scheduleOptions.find((item) => item.key === selectedScheduleKey);
+    if (!option) return;
+    const seq = requestSeqRef.current + 1;
+    requestSeqRef.current = seq;
+    const controller = new AbortController();
+    setFormData(buildEmptyFormData());
+    setLockedSegments(emptyLocks());
+    setTrfError("");
+    setTrfNotice("");
+    setTrfState("loading");
+    const userIdSegment = encodeURIComponent(userId);
+    const scheduleSegment = encodeURIComponent(selectedScheduleKey);
+
+    const loadTrf = async () => {
       try {
         const [feedbackRes, adminRes] = await Promise.all([
-          axios.get(`${API_BASE}/api/v1/admin/feedback-status/${userId}`),
-          axios.get(`${API_BASE}/api/v1/admin/get-admin-section/${userId}`),
+          http.get(
+            `${API_BASE}/api/v1/admin/feedback-status/${userIdSegment}/${scheduleSegment}`,
+            { signal: controller.signal }
+          ),
+          http.get(
+            `${API_BASE}/api/v1/admin/get-admin-section/${userIdSegment}/${scheduleSegment}`,
+            { signal: controller.signal }
+          ),
         ]);
-
-        if (!feedbackRes.data || !feedbackRes.data.success) {
-          throw new Error(feedbackRes.data?.message || "Failed to fetch user status.");
+        if (seq !== requestSeqRef.current) return;
+        const feedbackBody = asRecord(feedbackRes.data);
+        if (feedbackBody.success !== true || !feedbackBody.status || typeof feedbackBody.status !== "object") {
+          throw new Error(asString(feedbackBody.message) || "Failed to fetch user status.");
         }
-        if (!adminRes.data) {
-          throw new Error("Failed to fetch admin section.");
-        }
-
-        const status = feedbackRes.data.status || {};
-        const adminData = adminRes.data || {};
-
-        const writingScores: WritingScores =
-          status.writingScores || {
-            task1_overall: "",
-            task1_TA: "",
-            task1_CC: "",
-            task1_LR: "",
-            task1_GRA: "",
-            task2_overall: "",
-            task2_TR: "",
-            task2_CC: "",
-            task2_LR: "",
-            task2_GRA: "",
-          };
-
-        const updatedFormData: FormData = {
-          firstName: status.firstName || "",
-          lastName: status.lastName || "",
-          dateOfBirth: status.dateOfBirth || "",
-          sex: status.sex || "",
-          centreName: status.centreName || adminData.centreName || "",
-          testDate: status.testDate || adminData.testDate || "",
-          schemeCode: status.schemeCode || adminData.schemeCode || "",
-          resultDate: adminData.resultDate || "",
-          overall:
-            adminData.overallScore ||
-            (status.listeningMarks &&
-            status.readingMarks &&
-            writingScores.task1_overall &&
-            writingScores.task2_overall &&
-            status.speakingMarks
-              ? Math.round(
-                  (parseFloat(status.listeningMarks || "0") +
-                    parseFloat(status.readingMarks || "0") +
-                    (parseFloat(writingScores.task1_overall || "0") +
-                      parseFloat(writingScores.task2_overall || "0")) / 2 +
-                    parseFloat(status.speakingMarks || "0")) /
-                    4 /
-                    0.5
-                ) * 0.5
-              : ""),
-          proficiency: adminData.proficiencyLevel || "",
-          comments: adminData.adminComments || "",
-          adminSignature: adminData.adminSignature || "",
-          readingFeedback: status.readingFeedback || "",
-          listeningFeedback: status.listeningFeedback || "",
-          readingMarks: status.readingMarks || "",
-          writingMarks:
-            writingScores.task1_overall && writingScores.task2_overall
-              ? (
-                  (parseFloat(writingScores.task1_overall || "0") +
-                    parseFloat(writingScores.task2_overall || "0")) / 2
-                ).toFixed(1)
-              : writingScores.task1_overall || writingScores.task2_overall || "",
-          listeningMarks: status.listeningMarks || "",
-          speakingMarks: status.speakingMarks || "",
-          speakingFC: status.speakingFC || "",
-          speakingLR: status.speakingLR || "",
-          speakingGRA: status.speakingGRA || "",
-          speakingPRO: status.speakingPRO || "",
-          writingTask1TA: writingScores.task1_TA || "",
-          writingTask1CC: writingScores.task1_CC || "",
-          writingTask1LR: writingScores.task1_LR || "",
-          writingTask1GRA: writingScores.task1_GRA || "",
-          writingTask1Feedback: status.writingTask1?.join("\n") || "",
-          writingTask2TR: writingScores.task2_TR || "",
-          writingTask2CC: writingScores.task2_CC || "",
-          writingTask2LR: writingScores.task2_LR || "",
-          writingTask2GRA: writingScores.task2_GRA || "",
-          writingTask2Feedback: status.writingTask2?.join("\n") || "",
-          writingSign: status.writingSign || "",
-          speakingSign: status.speakingSign || "",
-          feedback: {
-            writingScores,
-            writingTask1: status.writingTask1 || [],
-            writingTask2: status.writingTask2 || [],
-            task1Notes: status.task1Notes || ["", "", "", "", ""],
-            task2Notes: status.task2Notes || ["", "", "", "", ""],
-            speakingScores: {
-              FC: status.speakingFC || "",
-              LR: status.speakingLR || "",
-              GRA: status.speakingGRA || "",
-              PRO: status.speakingPRO || "",
-              Total: status.speakingMarks || "",
-            },
-            speakingNotes: status.speakingFeedback || "",
-          },
-        };
-
-        const updatedLocks: Record<SegmentKey, boolean> = {
-          listening: !!status.listening,
-          reading: !!status.reading,
-          writing: !!status.writing,
-          speaking: !!status.speaking,
-        };
-
-        setFormData(updatedFormData);
-        setLockedSegments(updatedLocks);
-      } catch (err: any) {
-        console.error("Error fetching user and status:", err);
-        toast.error(err?.message || "Failed to load user data.");
-      } finally {
-        setLoading(false);
+        const adminData = asRecord(adminRes.data);
+        const derived = deriveTrfRecord({
+          status: asRecord(feedbackBody.status),
+          adminData,
+          userDoc: userProfile,
+          booking: option,
+        });
+        setFormData(derived.formData);
+        setLockedSegments(derived.locks);
+        setTrfNotice(derived.notice);
+        setTrfState(derived.state);
+      } catch (error: unknown) {
+        if (seq !== requestSeqRef.current || isCanceledRequest(error)) return;
+        setFormData(buildEmptyFormData());
+        setLockedSegments(emptyLocks());
+        setTrfNotice("");
+        setTrfError(readableError(error, "Failed to load your Test Report Form."));
+        setTrfState("error");
       }
     };
 
-    fetchUserAndStatus();
-  }, [userId]);
+    loadTrf();
+    return () => controller.abort();
+  }, [userId, selectedScheduleKey, selectionError, scheduleOptions, userProfile, trfAttempt]);
 
   useEffect(() => {
     if (!isPrint) return;
@@ -621,6 +993,10 @@ const A4_H_MM = 297;
 // ---- export handler (maps your 794x1123 px page to full A4 mm)
 const handleDownloadPDFFinalTRF = async () => {
   if (typeof window === "undefined") return;
+  if (trfState !== "ready") {
+    toast.error("Results are not available for export yet.");
+    return;
+  }
 
   const p1 = page1Ref.current;
   const p2 = page2Ref.current;
@@ -677,6 +1053,7 @@ const renderISO = (s?: string) => {
   const compact = s.replace(/\s+/g, "");         // guard against stray spaces/newlines
   return compact.replace(/-/g, "\u2011");        // replace "-" with non-breaking hyphen
 };
+  const showReport = trfState === "ready" || trfState === "incomplete";
   return (
     <div
       ref={trfRootRef}
@@ -698,6 +1075,163 @@ const renderISO = (s?: string) => {
         </div>
       ) : (
         <>
+          {bookingsState === "loading" && (
+            <div
+              className="w-[794px] max-w-full rounded-md border border-gray-200 bg-white p-4 text-sm text-gray-700"
+              data-trf-state="bookings-loading"
+            >
+              Loading your mock test bookings...
+            </div>
+          )}
+
+          {bookingsState === "error" && (
+            <div
+              className="w-[794px] max-w-full rounded-md border border-red-200 bg-red-50 p-4 text-sm text-red-700"
+              data-trf-state="bookings-error"
+            >
+              <p>Could not load your mock test bookings: {bookingsError}</p>
+              <button
+                type="button"
+                onClick={() => setBookingsAttempt((value) => value + 1)}
+                className="mt-2 rounded bg-red-600 px-3 py-1 text-sm font-semibold text-white hover:bg-red-700"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {bookingsState === "ready" && scheduleOptions.length === 0 && (
+            <div
+              className="w-[794px] max-w-full rounded-md border border-gray-200 bg-white p-4 text-sm text-gray-700"
+              data-trf-state="no-eligible-booking"
+            >
+              No eligible mock test bookings were found for your account.
+            </div>
+          )}
+
+          {bookingsState === "ready" && scheduleOptions.length > 0 && (
+            <div
+              className="w-[794px] max-w-full rounded-md border border-gray-300 bg-white p-4 shadow-sm"
+              data-trf-selector
+            >
+              <label
+                htmlFor="trf-schedule"
+                className="mb-1 block text-sm font-semibold text-[#00000f]"
+              >
+                Select Mock Test
+              </label>
+              <select
+                id="trf-schedule"
+                aria-label="Select mock test for TRF"
+                className="w-full rounded border border-gray-400 bg-white px-2 py-1 text-sm text-[#00000f]"
+                value={selectedScheduleKey}
+                onChange={(event) => chooseSchedule(event.target.value)}
+              >
+                {!selectedScheduleKey && <option value="">Select a mock test</option>}
+                {scheduleOptions.map((option) => (
+                  <option key={option.key} value={option.key}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+              <p className="mt-1 text-xs text-gray-600">
+                Only mock tests booked on your account are listed.
+              </p>
+            </div>
+          )}
+
+          {selectionError && (
+            <div
+              className="w-[794px] max-w-full rounded-md border border-red-200 bg-red-50 p-4 text-sm text-red-700"
+              data-trf-state="invalid-selection"
+              role="alert"
+            >
+              {selectionError}
+            </div>
+          )}
+
+          {!selectedScheduleKey && scheduleOptions.length > 1 && !selectionError && (
+            <div
+              className="w-[794px] max-w-full rounded-md border border-gray-200 bg-white p-4 text-sm text-gray-700"
+              data-trf-state="select-schedule"
+            >
+              Select a mock test above to view its Test Report Form.
+            </div>
+          )}
+
+          {selectedScheduleKey && trfState === "loading" && (
+            <div
+              className="w-[794px] max-w-full rounded-md border border-gray-200 bg-white p-4 text-sm text-gray-700"
+              data-trf-state="trf-loading"
+            >
+              Loading your Test Report Form...
+            </div>
+          )}
+
+          {trfState === "empty" && (
+            <div
+              className="w-[794px] max-w-full rounded-md border border-gray-200 bg-white p-4 text-sm text-gray-700"
+              data-trf-state="trf-empty"
+            >
+              <p>Results for this mock test are not available yet.</p>
+              <button
+                type="button"
+                onClick={() => setTrfAttempt((value) => value + 1)}
+                className="mt-2 rounded bg-blue-600 px-3 py-1 text-sm font-semibold text-white hover:bg-blue-700"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {trfState === "error" && (
+            <div
+              className="w-[794px] max-w-full rounded-md border border-red-200 bg-red-50 p-4 text-sm text-red-700"
+              data-trf-state="trf-error"
+            >
+              <p>Could not load your Test Report Form: {trfError}</p>
+              <button
+                type="button"
+                onClick={() => setTrfAttempt((value) => value + 1)}
+                className="mt-2 rounded bg-red-600 px-3 py-1 text-sm font-semibold text-white hover:bg-red-700"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {trfState === "incomplete" && (
+            <div
+              className="w-[794px] max-w-full rounded-md border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900"
+              data-trf-state="trf-incomplete"
+              role="status"
+            >
+              <p>{trfNotice || "Results are not complete yet."}</p>
+              <p className="mt-1">
+                Download PDF is unavailable until the result is complete.
+              </p>
+              <button
+                type="button"
+                onClick={() => setTrfAttempt((value) => value + 1)}
+                className="mt-2 rounded bg-amber-700 px-3 py-1 text-sm font-semibold text-white hover:bg-amber-800"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {trfState === "ready" && trfNotice && (
+            <div
+              className="w-[794px] max-w-full rounded-md border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900"
+              data-trf-state="trf-notice"
+              role="status"
+            >
+              {trfNotice}
+            </div>
+          )}
+
+          {showReport && (
+            <>
           {/* Page 1 */}
           <div
             ref={page1Ref}
@@ -1237,17 +1771,22 @@ const renderISO = (s?: string) => {
               <img src="/assets/ieltslogo.png" alt="British Council" className="h-14 object-contain" />
             </div>
           </div>
+            </>
+          )}
 
           {/* PDF-only view: no score chart */}
           {saveStatus && <p className="text-sm text-green-600">{saveStatus}</p>}
-          <div className="mt-4 flex justify-center">
-            <button
-              onClick={handleDownloadPDFFinalTRF}
-              className="mt-6 px-6 py-2 bg-blue-600 text-white font-semibold rounded hover:bg-blue-700"
-            >
-              Download PDF
-            </button>
-          </div>
+          {trfState === "ready" && (
+            <div className="mt-4 flex justify-center">
+              <button
+                onClick={handleDownloadPDFFinalTRF}
+                disabled={loading}
+                className="mt-6 px-6 py-2 bg-blue-600 text-white font-semibold rounded hover:bg-blue-700 disabled:opacity-60"
+              >
+                Download PDF
+              </button>
+            </div>
+          )}
         </>
       )}
     </div>
